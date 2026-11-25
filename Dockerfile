@@ -43,7 +43,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 RUN set -eu; \
-    mkdir -p /tmp/ghidra /opt /data/projects /data/exports /data/scripts /samples; \
+    mkdir -p /tmp/ghidra /opt /data/projects /data/exports /samples; \
     image_arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
     ghidra_dist_url="${GHIDRA_DIST_URL:-}"; \
     ghidra_dist_sha256="${GHIDRA_DIST_SHA256:-}"; \
@@ -86,11 +86,6 @@ RUN set -eu; \
       echo >&2 "Hint: use the default decompiler natives overlay or set GHIDRA_DECOMPILER_NATIVES_URL and GHIDRA_DECOMPILER_NATIVES_SHA256 for an overlay matching the Ghidra distribution."; \
       exit 1; \
     fi; \
-    jython_zip="$(find "${GHIDRA_INSTALL_DIR}/Extensions/Ghidra" -maxdepth 1 -name '*_Jython.zip' | head -n 1)"; \
-    if [ -n "${jython_zip}" ]; then \
-      mkdir -p "${GHIDRA_INSTALL_DIR}/Ghidra/Extensions"; \
-      unzip -q "${jython_zip}" -d "${GHIDRA_INSTALL_DIR}/Ghidra/Extensions"; \
-    fi; \
     rm -rf /tmp/ghidra
 
 RUN pip install --no-cache-dir uv==0.11.2
@@ -122,12 +117,11 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
 
 ENTRYPOINT ["docker-entrypoint.sh"]
 # --no-sync: the environment is fully built above; never resolve at start-up.
-# Import, project and export roots are pinned to the mounted volumes so an MCP
-# client cannot read or write outside them.  Scripts stay disabled: add
-# "--add-category", "scripts", "--script-root", "/data/scripts" (mounted
-# read-only) to expose and enable the scripts tools.
+# open_program imports only from the mounted /samples.  That is a guard rail for
+# the tool, not a sandbox: `execute` runs arbitrary Python, so the container
+# (non-root user, loopback-published port, the mounted volumes) is the boundary.
+# /data/exports is a writable mount for files that executed code writes out.
 CMD ["uv", "run", "--frozen", "--no-sync", "mecha_ghidra", \
      "--project-location", "/data/projects", "--project-name", "default", \
-     "--allowed-import-root", "/samples", "--allowed-project-root", "/data/projects", \
-     "--allowed-export-root", "/data/exports", \
-     "--transport", "http", "--mcp-host", "0.0.0.0", "--mcp-port", "8081", "--mcp-path", "/mcp"]
+     "--import-root", "/samples", \
+     "--transport", "http", "--host", "0.0.0.0", "--port", "8081", "--path", "/mcp"]

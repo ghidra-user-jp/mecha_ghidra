@@ -23,5 +23,5 @@ tests
 scripts
 *.md
 !README.md
-# export_program output directory mounted by docker-compose
+# output directory mounted by docker-compose
 exports/

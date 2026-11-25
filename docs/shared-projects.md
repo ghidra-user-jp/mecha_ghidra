@@ -1,109 +1,57 @@
-[English](shared-projects.md) | [日本語](shared-projects.ja.md) · [Documentation](usage.md) · [README](../README.md)
+[English](shared-projects.md) | [日本語](shared-projects.ja.md) · [README](../README.md)
 
-# Shared projects with Ghidra Server
+# Shared projects (Ghidra Server)
 
-Use Ghidra Server when people and MCP clients need to share analysis results. Each GUI or MCP process uses its **own local project cache**, connected to the same repository. Changes are exchanged through checkout and check-in; a GUI view is refreshed by reloading the saved/shared state.
+With a Ghidra Server behind the project, the AI's names, types and comments reach the people who continue the analysis in the Ghidra GUI: it checks a program out, edits and saves it, and checks it in as a new version.
 
-```text
-Ghidra GUI → local cache A ─┐
-                          ├→ Ghidra Server repository
-Mecha Ghidra → local cache B ┘
+There is no switch for this and no extra tool. When the server is started with the login below on a shared project, `db.shared` exists and is listed in the API summary and in `search`; otherwise it is not mentioned and `db.shared` says it is not configured.
+
+## Setup
+
+1. Create the shared project once in the Ghidra GUI (File > New Project > Shared Project), or use an existing one. The server opens the local project; the repository connection is part of it.
+2. Start the server with the account and the name of an environment variable that holds its password:
+
+   ```bash
+   export GHIDRA_SERVER_PASSWORD='...'
+   uv run mecha_ghidra --project-location /path/to/team.gpr \
+     --ghidra-server-user analyst-bot --ghidra-server-password-env GHIDRA_SERVER_PASSWORD
+   ```
+
+The password is read once, removed from the environment before Ghidra starts, and installed as Ghidra's client authenticator; there is no option that takes it on the command line. Use an account for the AI with the least privileges that work, not a personal one: see [Security](configuration.md#security).
+
+A server with a self-signed certificate is rejected by Ghidra 12.2. Pass the trust store through the JVM: `JAVA_TOOL_OPTIONS="-Dghidra.cacerts=/path/to/cacerts"`.
+
+`list_programs` reports the connection (`shared_project`: server, repository, connected) and, for each file, whether it is versioned and checked out.
+
+## Working with versions
+
+```python
+db.shared.status()                       # versioned, checked_out, version, latest_version, can_checkout, ...
+db.shared.checkout()                     # needed before edits can be saved
+db.function("FUN_00401040").rename("create_main_window")
+db.save()
+db.shared.checkin("name the window setup")   # a new version; keeps the checkout
 ```
 
-Never open the same local `.gpr/.rep` bundle in two processes. `create_project` creates a local project; it does not create a Ghidra Server repository.
-
-## Prepare the repository
-
-Install and configure the server using the bundled `server/svrREADME.md` or the [official Ghidra Server guide](https://github.com/NationalSecurityAgency/ghidra/blob/master/Ghidra/RuntimeScripts/Common/server/svrREADME.md). A local-password setup uses `-a0` and `-u`; the repository directory is the last application argument in `server/server.conf`:
-
-```text
-wrapper.app.parameter.1=-a0
-wrapper.app.parameter.2=-u
-wrapper.app.parameter.3=${ghidra.repositories.dir}
-```
-
-Set the repository directory and service account for your machine before installing the service. For the Linux/macOS scripts, a typical administrative sequence is:
-
-```bash
-sudo "$GHIDRA_INSTALL_DIR/server/svrInstall"
-sudo "$GHIDRA_INSTALL_DIR/server/svrAdmin" -add analyst
-sudo "$GHIDRA_INSTALL_DIR/server/svrAdmin" -add mecha-ghidra
-```
-
-After later configuration changes, restart that service with `sudo "$GHIDRA_INSTALL_DIR/server/ghidraSvr" restart`. On Windows, follow the `.bat` service instructions in the official guide.
-
-In the Ghidra GUI:
-
-1. Select **File → New Project → Shared Project**, then connect to the server.
-2. Log in with each newly created account and set its password. In local-password mode, an account created without an explicit password initially uses `changeme` and requires a password change.
-3. Create/select a repository and grant the `mecha-ghidra` account Read/Write permission.
-4. Create a separate local shared-project cache for MCP, then close that cache in the GUI before starting Mecha Ghidra.
-
-<details>
-<summary>Shared-project setup screenshots</summary>
-
-![Choose Shared Project](https://github.com/user-attachments/assets/1091c615-1590-4a49-aa2c-7628d6efed70)
-![Select the Ghidra Server](https://github.com/user-attachments/assets/0d1a0cef-fbee-4513-af18-3193a3529c2f)
-![Log in](https://github.com/user-attachments/assets/e03718b4-89df-4a2b-8609-521a42dd1878)
-![Change the initial password](https://github.com/user-attachments/assets/24da9ede-db7b-4ba2-8107-2fb7fe895968)
-![Create the repository](https://github.com/user-attachments/assets/3da1693c-3dd7-4ba8-a6e6-95b4767cf95c)
-![Configure repository access](https://github.com/user-attachments/assets/76ef63d5-de7a-48ca-8758-76b5157a98c3)
-![Finish shared-project setup](https://github.com/user-attachments/assets/80a8aa7e-659b-4d8e-bf5f-65eea292dc7f)
-
-</details>
-
-## Start Mecha Ghidra
-
-Set `GHIDRA_INSTALL_DIR` as in [local setup](usage.md#local-setup). Set `GHIDRA_SERVER_PASSWORD` in the server process environment, then point to the existing MCP cache:
-
-```bash
-uv run mecha_ghidra \
-  --project-location /work/mcp-cache/shared.gpr \
-  --transport stdio \
-  --add-category shared_sync \
-  --shared-sync-exclusive-checkout \
-  --ghidra-server-user mecha-ghidra \
-  --ghidra-server-password-env GHIDRA_SERVER_PASSWORD
-```
-
-Supply the username with exactly one of `--ghidra-server-password-env` or `--ghidra-server-password`. Missing/empty passwords and conflicting options fail startup. Prefer an environment variable to putting the password in process arguments. For HTTP, also apply the [transport and file-access settings](configuration.md).
-
-## Edit and share a program
-
-These are MCP operations. Use the target `default` unless you registered another name.
-
-1. Call `list_project_programs`, then `get_project_sync_status(domain_path="/sample.bin")`.
-2. For a versioned file, call `checkout_project_program(domain_path="/sample.bin")`. For a private file in a repository-connected project, use `add_project_program_to_version_control` before the versioned workflow.
-3. Call `load_project_program(domain_path="/sample.bin")`, then edit with `apply_edits` to add names and comments. Loading never analyzes: if the reply has `is_analyzed: false`, first run `analyze_program`, a background job that needs the checkout from step 2. Its results are saved and committed with your edits.
-4. Call `save_project_program` to save the local project, then `commit_project_program` to check changes into the repository. Inspect the returned `committed` value.
-5. From the other local cache, obtain the latest repository state and reload the GUI program to see it. Use `pull_project_program` to follow the latest version from MCP.
-
-Mutating tools on versioned shared files require a checkout (`CHECKOUT_REQUIRED`). `exclusive` omitted from checkout follows `--shared-sync-exclusive-checkout`. Exclusive checkout prevents another checkout while it is held, reducing conflicts that headless mode cannot merge. Checkout, commit, pull, and related operations close/reopen the loaded program when needed to release Ghidra's in-use constraints.
-
-<a id="conflicts"></a>
-
-## Resolve conflicts deliberately
-
-Headless Ghidra does not resolve merge conflicts. Default operations stop rather than choosing which edits to lose.
-
-| Operation | Result |
+| Method | Effect |
 | --- | --- |
-| Commit with the default `on_conflict="abort"` | `MERGE_REQUIRED` if the checkout needs a merge |
-| Commit with `on_conflict="keep"` | Park local edits in a `.keep` copy; return `kept_program` and `committed=false`; the loaded target follows the kept copy |
-| Commit with `on_conflict="discard"` | Drop conflicting local edits and follow the latest state; `committed=false` |
-| Pull with `on_local_changes="discard"` | Drop a disposable stale checkout and follow the latest version |
-| Pull requiring a merge without a disposable checkout | `MERGE_REQUIRED` |
+| `status()` | Version-control facts of the open program |
+| `add(comment)` | Put a private program under version control as version 1 |
+| `checkout(exclusive=False)` | Check out; `exclusive=True` keeps others from checking out |
+| `checkin(comment, keep_checked_out=True)` | Commit the saved program as a new version |
+| `update()` | Bring the program to the latest version on the server |
+| `undo_checkout(keep=False)` | Give up the checkout and its changes; `keep=True` leaves them as `<name>.keep` |
 
-`status="ok"` on a keep/discard response does not mean a check-in happened. Check `committed`, `conflict_kept`, and `conflict_discarded`. To combine competing edits, resolve them in a GUI-capable Ghidra workflow.
+Things to know:
 
-<a id="history"></a>
+- **Save before checking in.** `checkin` refuses unsaved changes and says to call `db.save()`.
+- **No merges.** If someone else checked in since your checkout, check-in and update answer `MERGE_REQUIRED`: a person merges in the Ghidra GUI. An exclusive checkout avoids the situation.
+- **The program object changes.** `add`, `checkout`, `undo_checkout` and some updates reopen the program. `program`, `currentProgram` and `flat` are rebound; models and raw objects fetched before must be fetched again.
+- **A program that is not checked out is a read-only view.** Edits made in it cannot be saved or carried into a checkout.
+- **If the server goes away**, calls answer `NOT_CONNECTED`; nothing prompts and nothing hangs.
 
-## Inspect history
+In the [GUI backend](gui-live.md) version control stays with the person at the GUI and `db.shared` is not offered.
 
-Use `get_version_history` and `get_version_diff(include_details=true)` to inspect changes. `load_project_program(domain_path="/sample.bin", version=N)` opens a past version read-only and reports `read_only=true`. Mutations fail with `READ_ONLY_PROGRAM`; sync operations do not retarget the pinned historical session. Load without `version` to return to the current file. Loading the already-held domain path reloads it and reports `reloaded=true`.
+## Verified
 
-## Delete a shared file
-
-`delete_shared_project_file` requires an explicit `domain_path` and `confirm` equal to its normalized path. The file must be unloaded with no active checkouts. Private files require `allow_private=true`.
-
-Versioned deletion additionally requires `expected_latest_version` and `allow_non_atomic_versioned_delete=true`. Ghidra provides no atomic compare-and-delete operation, so exclude concurrent writers before using that opt-in. `terminate_project_program_checkout` is a separate administrative operation that requires an explicit checkout ID.
+On a real Ghidra Server 12.2 on loopback: add, checkout, edit and save, check-in (version and history), update after another client's check-in, the merge-required refusals, exclusive checkouts, undo with and without keeping, and a server stopped mid-run. Not verified: a second client in another process, very large programs, cancelling a version-control operation.

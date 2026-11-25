@@ -1,0 +1,183 @@
+"""stdio and Streamable HTTP.
+
+HTTP runs stateless (application state lives in the process, keyed by program
+and job ids) and is allowed to answer with an SSE stream: in JSON-only mode
+the SDK drops progress notifications and never tells a handler that its client
+went away.  A short call still gets a plain JSON response.
+
+Only loopback Host and Origin values are accepted unless the server is bound
+to a specific address, even when it listens on 0.0.0.0 inside a container:
+that is what stops a web page from reaching the server through DNS rebinding.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hmac
+import logging
+import signal
+import socket
+import threading
+from typing import Any, Callable
+
+from mcp.server.transport_security import TransportSecuritySettings
+
+logger = logging.getLogger(__name__)
+
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "[::1]")
+_WILDCARD_HOSTS = ("0.0.0.0", "::")  # noqa: S104 - compared, not bound
+
+
+def normalize_http_path(path: str) -> str:
+    cleaned = "/" + path.strip().strip("/")
+    return cleaned if cleaned != "/" else "/mcp"
+
+
+def _security_for(hosts: tuple[str, ...]) -> TransportSecuritySettings:
+    allowed_hosts: list[str] = []
+    allowed_origins: list[str] = []
+    for host in hosts:
+        # Host omits the port on a scheme's default port and carries it otherwise.
+        allowed_hosts.extend((host, f"{host}:*"))
+        for scheme in ("http", "https"):
+            allowed_origins.extend((f"{scheme}://{host}", f"{scheme}://{host}:*"))
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True, allowed_hosts=allowed_hosts, allowed_origins=allowed_origins
+    )
+
+
+def transport_security(host: str) -> TransportSecuritySettings:
+    normalized = host.strip().lower()
+    if normalized in ("127.0.0.1", "localhost", "::1") or normalized in _WILDCARD_HOSTS:
+        if normalized in _WILDCARD_HOSTS:
+            logger.warning(
+                "MCP listens on %s but accepts only loopback Host/Origin headers (DNS-rebinding protection). "
+                "execute runs arbitrary code: bind a specific address and add TLS and access control for remote use.",
+                host,
+            )
+        return _security_for(_LOOPBACK_HOSTS)
+    if ":" in normalized and not normalized.startswith("["):
+        normalized = f"[{normalized}]"
+    return _security_for((normalized,))
+
+
+class BearerToken:
+    """ASGI middleware: refuse HTTP requests without ``Authorization: Bearer <token>``."""
+
+    def __init__(self, app: Any, token: str):
+        self.app = app
+        self._expected = f"Bearer {token}".encode()
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] == "http":
+            values = [value for name, value in scope.get("headers", ()) if name.lower() == b"authorization"]
+            if len(values) != 1 or not hmac.compare_digest(values[0], self._expected):
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 401,
+                        "headers": [(b"www-authenticate", b"Bearer"), (b"content-length", b"0")],
+                    }
+                )
+                await send({"type": "http.response.body", "body": b""})
+                return
+        await self.app(scope, receive, send)
+
+
+def build_http_app(server: Any, *, host: str, path: str, token: str | None) -> Any:
+    app = server.streamable_http_app(
+        streamable_http_path=normalize_http_path(path),
+        stateless_http=True,
+        json_response=False,
+        transport_security=transport_security(host),
+        host=host,
+    )
+    return BearerToken(app, token) if token else app
+
+
+@contextlib.contextmanager
+def _graceful_hangup(http_server: Any):
+    """Give SIGHUP the graceful shutdown uvicorn gives only SIGINT and SIGTERM.
+
+    uvicorn stops accepting, finishes the requests in flight and then replays
+    the signals it caught to the handlers installed before it.  SIGHUP is
+    replayed here the same way once serving ends, so the CLI's handler saves
+    and closes the programs and the process exits with 128 + SIGHUP.
+    """
+    sighup = getattr(signal, "SIGHUP", None)
+    if (
+        sighup is None
+        or threading.current_thread() is not threading.main_thread()
+        or signal.getsignal(sighup) is signal.SIG_IGN
+    ):
+        yield
+        return
+    hangups: list[int] = []
+
+    def hang_up(signum: int, frame: Any) -> None:
+        hangups.append(signum)
+        http_server.handle_exit(signum, frame)
+
+    previous = signal.signal(sighup, hang_up)
+    try:
+        yield
+    finally:
+        signal.signal(sighup, signal.SIG_DFL if previous is None else previous)
+    if hangups:
+        signal.raise_signal(sighup)
+
+
+def serve_stdio(server: Any, on_serving: Callable[[], None]) -> None:
+    """Serve one stdio client until it disconnects.  ``on_serving`` runs once the wire is safe."""
+
+    async def run() -> None:
+        from mcp.server.stdio import stdio_server
+
+        async with stdio_server() as (read_stream, write_stream):
+            # fd 1 now carries only MCP frames, so start-up output cannot corrupt the stream.
+            on_serving()
+            await server.run(read_stream, write_stream, server.create_initialization_options())
+
+    asyncio.run(run())
+
+
+def serve_http(
+    server: Any,
+    *,
+    host: str,
+    port: int,
+    path: str,
+    token: str | None,
+    log_level: str,
+    on_serving: Callable[[Callable[[], None]], None],
+    sock: socket.socket | None = None,
+) -> None:
+    """Serve HTTP until a shutdown signal.  ``on_serving(stop)`` gets a function that ends the server."""
+
+    async def run() -> None:
+        import uvicorn
+
+        app = build_http_app(server, host=host, path=path, token=token)
+        level = {"warn": "warning", "fatal": "critical"}.get(log_level.lower(), log_level.lower())
+        config = uvicorn.Config(app, host=host, port=port, log_level=level)
+        http_server = uvicorn.Server(config)
+
+        def stop() -> None:
+            http_server.should_exit = True
+
+        on_serving(stop)
+        with _graceful_hangup(http_server):
+            await (http_server.serve() if sock is None else http_server.serve(sockets=[sock]))
+
+    asyncio.run(run())
+
+
+__all__ = [
+    "BearerToken",
+    "build_http_app",
+    "normalize_http_path",
+    "serve_http",
+    "serve_stdio",
+    "transport_security",
+]

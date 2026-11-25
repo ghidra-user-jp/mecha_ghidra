@@ -1,0 +1,601 @@
+"""Headless backend: one Ghidra project owned by this process.
+
+Rules carried over from v1:
+
+* programs are opened through their ``DomainFile`` and released with the same
+  consumer — ``GhidraProject.openProgram`` keeps a permanent "Batch Processing"
+  transaction open, which breaks undo, ``isChanged`` and saving;
+* an import is load, save, close, then reopen through the ``DomainFile``;
+* a cancelled analysis returns normally from Ghidra, so the monitor is checked
+  before the program is marked analysed (``pyghidra.analyze`` marks it anyway);
+* the "Analyzed" option is read only if it exists: reading a missing option
+  registers it, which is a write.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+from collections.abc import Iterator
+from itertools import islice
+from pathlib import Path
+from typing import Any, Callable, TypeVar
+
+from mecha_ghidra.api.functions import count_functions
+from mecha_ghidra.config import Settings
+from mecha_ghidra.errors import (
+    OPEN_TRANSACTION,
+    PROGRAM_NOT_FOUND,
+    STARTUP_FAILED,
+    ExecutionInterrupted,
+    MechaError,
+)
+from mecha_ghidra.runtime import jvm
+from mecha_ghidra.runtime.backend import TRANSACTION_PREFIX, Capabilities, OpenSpec, ProgramHandle, TransactionOutcome
+from mecha_ghidra.runtime.paths import file_sha256, project_files_in, resolve_import_path
+from mecha_ghidra.runtime.serialize import format_address
+
+T = TypeVar("T")
+logger = logging.getLogger(__name__)
+
+MAX_PROJECT_FILES = 500
+# Keys DefaultProjectManager rewrites whenever a project is opened.
+_PROJECT_PREFERENCES = ("LastOpenedProject", "RecentProjects", "ViewedProjects", "ServerInfo")
+MAX_CARD_ENTRY_POINTS = 8
+PROGRAM_CONTENT_TYPE = "Program"
+
+
+# --------------------------------------------------------------------------- program helpers (shared with the GUI backend)
+
+
+def program_is_analyzed(program: Any) -> bool:
+    options = program.getOptions("Program Information")
+    return bool(options.contains("Analyzed") and options.getBoolean("Analyzed", False))
+
+
+def shared_state(domain_file: Any) -> dict[str, Any] | None:
+    """Version-control facts of a project file, or None when it is not under version control."""
+    if domain_file is None or not domain_file.isVersioned():
+        return None
+    state: dict[str, Any] = {
+        "versioned": True,
+        "checked_out": bool(domain_file.isCheckedOut()),
+        "version": int(domain_file.getVersion()),
+        "latest_version": int(domain_file.getLatestVersion()),
+    }
+    if state["checked_out"]:
+        state["exclusive"] = bool(domain_file.isCheckedOutExclusive())
+        state["modified_since_checkout"] = bool(domain_file.modifiedSinceCheckout())
+    return state
+
+
+def describe_program(handle: ProgramHandle) -> dict[str, Any]:
+    program = handle.program
+    card: dict[str, Any] = {
+        "format": str(program.getExecutableFormat()),
+        "language": str(program.getLanguageID()),
+        "compiler": str(program.getCompilerSpec().getCompilerSpecID()),
+        "image_base": format_address(program.getImageBase()),
+        "address_range": [format_address(program.getMinAddress()), format_address(program.getMaxAddress())],
+        "function_count": count_functions(program),
+        "analyzed": program_is_analyzed(program),
+        "unsaved": bool(program.isChanged()),
+    }
+    sha256 = program.getExecutableSHA256()
+    if sha256 is not None:
+        card["sha256"] = str(sha256)
+    functions = program.getFunctionManager()
+    entries = []
+    for address in program.getSymbolTable().getExternalEntryPointIterator():
+        function = functions.getFunctionAt(address)
+        if function is not None:
+            entries.append(f"{function.getName()}@{format_address(address)}")
+        if len(entries) >= MAX_CARD_ENTRY_POINTS:
+            break
+    if entries:
+        card["entry_points"] = entries
+    shared = shared_state(handle.domain_file)
+    if shared is not None:
+        card["shared"] = shared
+    return card
+
+
+def open_transaction_info(program: Any) -> dict[str, Any] | None:
+    info = program.getCurrentTransactionInfo()
+    if info is None:
+        return None
+    return {
+        "description": str(info.getDescription()),
+        "id": int(info.getID()),
+        "open_subtransactions": [str(name) for name in info.getOpenSubTransactions()],
+    }
+
+
+def rollback_open_transaction(program: Any) -> list[str]:
+    """End every open entry of the current transaction without committing.
+
+    ``startTransaction`` returns the index of its entry within the current
+    transaction, so a transaction whose id was lost can still be ended by
+    trying the indexes in turn.
+    """
+    info = program.getCurrentTransactionInfo()
+    if info is None:
+        return []
+    names = [str(name) for name in info.getOpenSubTransactions()]
+    for index in range(4096):
+        if program.getCurrentTransactionInfo() is None:
+            break
+        try:
+            program.endTransaction(index, False)
+        except Exception:
+            continue
+    return names
+
+
+def undo_marker(program: Any) -> tuple[int, str]:
+    return int(program.getAllUndoNames().size()), str(program.getUndoName())
+
+
+def run_transaction(program: Any, description: str, fn: Callable[[], T]) -> tuple[T, TransactionOutcome]:
+    """Explicit start/end: ``program.withTransaction`` commits even when the callback throws."""
+    transaction = program.startTransaction(description)
+    info = program.getCurrentTransactionInfo()
+    succeeded = False
+    try:
+        result = fn()
+        succeeded = True
+    finally:
+        program.endTransaction(transaction, succeeded)
+    committed = info is not None and str(info.getStatus()) == "COMMITTED"
+    changed = info is not None and bool(info.hasCommittedDBTransaction())
+    return result, TransactionOutcome(committed=committed, changed=changed)
+
+
+def undo_mecha_steps(program: Any, steps: int) -> list[str]:
+    """Undo up to ``steps`` steps, refusing anything this server did not name."""
+    if program.getCurrentTransactionInfo() is not None:
+        raise MechaError(
+            OPEN_TRANSACTION,
+            "cannot undo while a transaction is open",
+            hint="End the open transaction first (see open_transaction in the last result).",
+        )
+    undone: list[str] = []
+    for _ in range(max(0, steps)):
+        if not program.canUndo():
+            break
+        name = str(program.getUndoName())
+        if not name.startswith(TRANSACTION_PREFIX):
+            if undone:
+                break
+            raise MechaError(
+                "UNDO_REFUSED",
+                f"the next undo step is {name!r}, which was not made through a db write method",
+                hint="db.undo() only undoes 'Mecha: ...' steps. A raw transaction of your own can be undone with program.undo().",
+            )
+        program.undo()
+        undone.append(name[len(TRANSACTION_PREFIX) :])
+    return undone
+
+
+def analyze_program(program: Any, monitor: Any) -> None:
+    """Auto-analysis in one transaction; a cancelled run is rolled back and never marked analysed."""
+    from ghidra.app.script import GhidraScriptUtil
+    from ghidra.program.flatapi import FlatProgramAPI
+    from ghidra.program.util import GhidraProgramUtilities
+
+    def analyze() -> None:
+        FlatProgramAPI(program, monitor).analyzeAll(program)
+        if monitor.isCancelled():
+            timed_out = bool(getattr(monitor, "didTimeout", lambda: False)())
+            raise ExecutionInterrupted("timeout" if timed_out else "cancelled")
+        GhidraProgramUtilities.markProgramAnalyzed(program)
+
+    # Script-based analyzers (e.g. the Windows resource analyzer) need the OSGi bundle host.
+    GhidraScriptUtil.acquireBundleHostReference()
+    try:
+        run_transaction(program, TRANSACTION_PREFIX + "auto analysis", analyze)
+    finally:
+        GhidraScriptUtil.releaseBundleHostReference()
+
+
+@contextlib.contextmanager
+def preserved_project_preferences() -> Iterator[None]:
+    """Keep the user's Ghidra GUI preferences as they were across a project open or create.
+
+    Ghidra's project manager records every project it opens as the last opened
+    and a recent project.  Those entries belong to the user's GUI: without this,
+    the next Ghidra they start would try to open this server's project.
+    """
+    from ghidra.framework.preferences import Preferences
+
+    remembered = {key: Preferences.getProperty(key) for key in _PROJECT_PREFERENCES}
+    try:
+        yield
+    finally:
+        try:
+            for key, value in remembered.items():
+                if value is None:
+                    Preferences.removeProperty(key)
+                else:
+                    Preferences.setProperty(key, value)
+            Preferences.store()
+        except Exception:
+            logger.warning("could not restore the Ghidra project preferences", exc_info=True)
+
+
+def split_project_location(location: Path, name: str) -> tuple[Path, str]:
+    """Accept either a directory plus a name, or the path of a ``.gpr`` file."""
+    if location.suffix == ".gpr":
+        return location.parent, location.stem
+    return location, name
+
+
+class HeadlessBackend:
+    capabilities = Capabilities(import_files=True, analyze=True, save_on_close=True, gui=False)
+
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        location = settings.project_location or (Path.home() / ".mecha_ghidra" / "projects")
+        self.project_dir, self.project_name = split_project_location(location.expanduser(), settings.project_name)
+        self.project: Any = None
+
+    # ------------------------------------------------------------------ lifecycle
+
+    def start(self) -> None:
+        jvm.start_headless_jvm(self.settings.ghidra_path, redirect_stdout=True)
+        jvm.attach_current_thread("mecha-startup")
+        try:
+            self._install_authenticator()
+            self._open_project()
+        finally:
+            jvm.detach_current_thread()
+
+    def _install_authenticator(self) -> None:
+        shared = self.settings.shared
+        if shared is None:
+            return
+        from ghidra.framework.client import ClientUtil, PasswordClientAuthenticator
+
+        ClientUtil.setClientAuthenticator(PasswordClientAuthenticator(shared.user, shared.password))
+        # The authenticator keeps what it needs inside the JVM; do not leave a copy where executed
+        # code finds it by walking the settings (it can still dig it out of the JVM: see the docs).
+        object.__setattr__(shared, "password", "")
+
+    def _open_project(self) -> None:
+        import pyghidra
+
+        self.project_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            with preserved_project_preferences():
+                self.project = pyghidra.open_project(str(self.project_dir), self.project_name, create=True)
+        except Exception as exc:
+            text = f"{type(exc).__name__}: {getattr(exc, 'getMessage', lambda: None)() or exc}"
+            locked = "lock" in text.lower()
+            raise MechaError(
+                STARTUP_FAILED,
+                f"could not open the Ghidra project {self.project_dir / self.project_name}: {text}",
+                hint=(
+                    "Another process (a Ghidra GUI or a second server) has this project open. Close it, or give "
+                    "this server its own project with --project-name / --project-location."
+                    if locked
+                    else None
+                ),
+            ) from exc
+
+    def shutdown(self) -> None:
+        if self.project is not None:
+            try:
+                self.project.close()
+            except Exception:
+                logger.exception("closing the project failed")
+            self.project = None
+
+    # ------------------------------------------------------------------ threads and monitors
+
+    def attach_thread(self, name: str) -> Any:
+        return jvm.attach_current_thread(name)
+
+    def detach_thread(self) -> None:
+        jvm.detach_current_thread()
+
+    def interrupt_thread(self, token: Any) -> None:
+        if token is not None:
+            token.interrupt()
+
+    def clear_interrupt(self) -> None:
+        jvm.clear_interrupt()
+
+    def new_monitor(self, timeout: float) -> Any:
+        return jvm.new_monitor(timeout)
+
+    def flat_api(self, handle: ProgramHandle, monitor: Any) -> Any:
+        from ghidra.program.flatapi import FlatProgramAPI
+
+        return FlatProgramAPI(handle.program, monitor)
+
+    # ------------------------------------------------------------------ project
+
+    def _project_data(self) -> Any:
+        if self.project is None:
+            raise MechaError(STARTUP_FAILED, "the Ghidra project is not open")
+        return self.project.getProjectData()
+
+    def project_files(self) -> list[dict[str, Any]]:
+        files = []
+        for domain_file in islice(project_files_in(self._project_data().getRootFolder()), MAX_PROJECT_FILES):
+            entry: dict[str, Any] = {"path": str(domain_file.getPathname()), "type": str(domain_file.getContentType())}
+            shared = shared_state(domain_file)
+            if shared is not None:
+                entry["shared"] = shared
+            files.append(entry)
+        return files
+
+    def locate(self, spec: OpenSpec) -> str | None:
+        path = spec.path.strip()
+        data = self._project_data()
+        loader_format = None
+        if spec.loader:
+            from ghidra.app.util.opinion import LoaderService
+
+            loader_format = next(
+                (
+                    str(loader.getName())
+                    for loader in LoaderService.getAllLoaders()
+                    if str(loader.getClass().getSimpleName()) == spec.loader
+                ),
+                None,
+            )
+            if loader_format is None:
+                raise MechaError("IMPORT_FAILED", f"unknown loader {spec.loader!r}")
+
+        def matches_options(metadata: Any) -> bool:
+            return (
+                (not spec.language or str(metadata.get("Language ID")).split(" ", 1)[0] == spec.language)
+                and (not spec.compiler or str(metadata.get("Compiler ID")) == spec.compiler)
+                and (not loader_format or str(metadata.get("Executable Format")) == loader_format)
+            )
+
+        def project_path(item: Any) -> str:
+            if (spec.language or spec.compiler or spec.loader) and not matches_options(item.getMetadata()):
+                raise MechaError(
+                    "IMPORT_OPTIONS_MISMATCH",
+                    f"{item.getPathname()} was imported with different options",
+                    hint="Pass the original binary's filesystem path to import with these options.",
+                )
+            return str(item.getPathname())
+
+        local = Path(path).expanduser()
+        project_name = path.replace("\\", "/")
+        if path.startswith("/") or ("/" in project_name and not local.exists()):
+            existing = data.getFile("/" + project_name.lstrip("/"))
+            if existing is not None:
+                return project_path(existing)
+        candidates = project_files_in(data.getRootFolder())
+        if not local.exists() and "/" not in path and "\\" not in path:
+            named = [item for item in candidates if str(item.getName()) == path]
+            if len(named) == 1:
+                return project_path(named[0])
+        digest = file_sha256(resolve_import_path(path, self.settings.import_roots))
+        for item in candidates:
+            if str(item.getContentType()) != PROGRAM_CONTENT_TYPE:
+                continue
+            metadata = item.getMetadata()
+            if str(metadata.get("Executable SHA256")) == digest and matches_options(metadata):
+                return str(item.getPathname())
+        return None
+
+    def _other_architectures(self, path: Path, chosen: str) -> list[str]:
+        """Preferred load specs the loader did not pick (the other slices of a universal binary)."""
+        from ghidra.app.util.bin import FileByteProvider
+        from ghidra.app.util.opinion import LoaderService
+        from ghidra.formats.gfilesystem import FileSystemService
+        from java.io import File
+        from java.nio.file import AccessMode
+
+        java_file = File(str(path))
+        provider = FileByteProvider(java_file, FileSystemService.getInstance().getLocalFSRL(java_file), AccessMode.READ)
+        try:
+            others: list[str] = []
+            specs = LoaderService.getAllSupportedLoadSpecs(provider)
+            for loader in specs.keySet():
+                for spec in specs.get(loader):
+                    pair = spec.getLanguageCompilerSpec()
+                    if spec.isPreferred() and pair is not None:
+                        text = f"{pair.languageID}:{pair.compilerSpecID}"
+                        if not text.startswith(chosen) and text not in others:
+                            others.append(text)
+                break  # only the best loader's specs
+            return others
+        finally:
+            provider.close()
+
+    def _import(self, path: Path, spec: OpenSpec, monitor: Any) -> Any:
+        import pyghidra
+
+        builder = (
+            pyghidra.program_loader().project(self.project).projectFolderPath("/").source(str(path)).monitor(monitor)
+        )
+        if spec.loader:
+            builder = builder.loaders(spec.loader)
+        if spec.language:
+            builder = builder.language(spec.language)
+        if spec.compiler:
+            builder = builder.compiler(spec.compiler)
+        try:
+            results = builder.load()
+        except Exception as exc:
+            raise MechaError(
+                "IMPORT_FAILED",
+                f"Ghidra could not load {path.name}: {getattr(exc, 'getMessage', lambda: None)() or exc}",
+                hint="For a raw image pass loader='BinaryLoader' and language='<processor>:<endian>:<size>:<variant>' (search('language id') lists the form).",
+            ) from exc
+        try:
+            loaded = results.getPrimary()
+            if loaded is None:
+                raise MechaError("IMPORT_FAILED", f"Ghidra produced no program for {path.name}")
+            return loaded.save(monitor)
+        finally:
+            results.close()
+
+    def open_program(self, spec: OpenSpec, monitor: Any, phase: Callable[[str], None]) -> ProgramHandle:
+        from java.lang import Object
+
+        key = self.locate(spec)
+        imported = False
+        notes: dict[str, Any] = {}
+        if key is None:
+            phase("importing")
+            path = resolve_import_path(spec.path, self.settings.import_roots)
+            domain_file = self._import(path, spec, monitor)
+            imported = True
+        else:
+            domain_file = self._project_data().getFile(key)
+        if str(domain_file.getContentType()) != PROGRAM_CONTENT_TYPE:
+            raise MechaError(
+                PROGRAM_NOT_FOUND, f"{domain_file.getPathname()} is a {domain_file.getContentType()}, not a program"
+            )
+        phase("opening")
+        consumer = Object()
+        program = domain_file.getDomainObject(consumer, True, False, monitor)
+        if imported:
+            try:
+                others = self._other_architectures(path, str(program.getLanguageID()))
+            except Exception:
+                others = []
+            if others:
+                notes["other_architectures"] = others
+                notes["architecture_note"] = (
+                    f"The file holds several architectures; {program.getLanguageID()} was loaded. "
+                    "Pass language=<id> to open_program for another one."
+                )
+        return ProgramHandle(
+            key=str(domain_file.getPathname()),
+            name=str(domain_file.getName()),
+            program=program,
+            consumer=consumer,
+            domain_file=domain_file,
+            imported=imported,
+            notes=notes,
+        )
+
+    def is_open(self, handle: ProgramHandle) -> bool:
+        return not handle.program.isClosed()
+
+    def analyze(self, handle: ProgramHandle, monitor: Any, *, force: bool = False) -> None:
+        if program_is_analyzed(handle.program) and not force:
+            return
+        analyze_program(handle.program, monitor or jvm.new_monitor(self.settings.max_timeout))
+
+    def save(self, handle: ProgramHandle, monitor: Any) -> None:
+        from ghidra.util.task import TaskMonitor
+
+        program = handle.program
+        if not program.isChanged():
+            return
+        if not program.canSave():
+            raise MechaError(
+                "SAVE_REFUSED",
+                f"{handle.name} cannot be saved (read-only, or a versioned file that is not checked out)",
+                hint="For a shared project check the file out first: db.shared.checkout().",
+            )
+        if program.getCurrentTransactionInfo() is not None:
+            raise MechaError(
+                OPEN_TRANSACTION, "cannot save while a transaction is open", hint="End the open transaction first."
+            )
+        program.save("Mecha Ghidra", monitor or TaskMonitor.DUMMY)
+        if program.isChanged():
+            raise MechaError("SAVE_FAILED", f"{handle.name} still has unsaved changes after saving")
+
+    def close(self, handle: ProgramHandle, *, save: bool) -> None:
+        program = handle.program
+        if not program.isClosed():
+            if save:
+                self.save(handle, None)
+            program.release(handle.consumer)
+
+    def unsaved(self, handle: ProgramHandle) -> bool:
+        return bool(handle.program.isChanged())
+
+    def describe(self, handle: ProgramHandle) -> dict[str, Any]:
+        return describe_program(handle)
+
+    def status(self) -> dict[str, Any]:
+        status: dict[str, Any] = {
+            "backend": "headless",
+            "project": str(self.project_dir / self.project_name),
+        }
+        if self.settings.read_only:
+            status["read_only"] = True
+        status["shared_project"] = self.shared_status()
+        if self.settings.bsim is not None:
+            from mecha_ghidra.api.bsim import public_url
+
+            # Never the configured URL as typed: it may carry a password.
+            status["bsim"] = {"configured": True, "url": public_url(self.settings.bsim.url)}
+        else:
+            status["bsim"] = {"configured": False}
+        return status
+
+    def extras(self, session: Any) -> dict[str, Any]:
+        extras: dict[str, Any] = {}
+        if self.settings.shared is not None or (self.project is not None and self.project.getRepository() is not None):
+            from mecha_ghidra.api.shared import Shared
+
+            extras["shared"] = Shared(session)
+        if self.settings.bsim is not None:
+            from mecha_ghidra.api.bsim import Bsim
+
+            extras["bsim"] = Bsim(session, self.settings.bsim)
+        return extras
+
+    def shared_status(self) -> dict[str, Any]:
+        configured = self.settings.shared is not None
+        status: dict[str, Any] = {"configured": configured}
+        repository = None if self.project is None else self.project.getRepository()
+        if repository is None:
+            if configured:
+                status["connected"] = False
+                status["note"] = "credentials are configured but this project is not a shared (Ghidra Server) project"
+            return status
+        info = repository.getServerInfo()
+        status.update(
+            connected=bool(repository.isConnected()),
+            server=f"{info.getServerName()}:{info.getPortNumber()}" if info is not None else None,
+            repository=str(repository.getName()),
+        )
+        if configured:
+            status["user"] = self.settings.shared.user
+        return status
+
+    # ------------------------------------------------------------------ writes
+
+    def transact(self, handle: ProgramHandle, description: str, fn: Callable[[], T]) -> tuple[T, TransactionOutcome]:
+        return run_transaction(handle.program, description, fn)
+
+    def open_transaction(self, handle: ProgramHandle) -> dict[str, Any] | None:
+        return open_transaction_info(handle.program)
+
+    def rollback_open_transaction(self, handle: ProgramHandle) -> list[str]:
+        return rollback_open_transaction(handle.program)
+
+    def undo(self, handle: ProgramHandle, steps: int) -> list[str]:
+        return undo_mecha_steps(handle.program, steps)
+
+    def undo_marker(self, handle: ProgramHandle) -> Any:
+        return undo_marker(handle.program)
+
+
+__all__ = [
+    "HeadlessBackend",
+    "analyze_program",
+    "describe_program",
+    "open_transaction_info",
+    "preserved_project_preferences",
+    "program_is_analyzed",
+    "rollback_open_transaction",
+    "run_transaction",
+    "shared_state",
+    "split_project_location",
+    "undo_marker",
+    "undo_mecha_steps",
+]
