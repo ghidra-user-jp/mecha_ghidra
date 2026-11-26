@@ -138,3 +138,56 @@ def test_cross_program_write_is_independent_of_a_concurrent_rollback(ghidra, tmp
         release.set()
         workspace.close(target.key, False)
         workspace.close(caller.key, False)
+
+
+def test_raw_layout_is_applied_before_analysis_and_part_of_identity(ghidra, tmp_path):
+    workspace = ghidra.workspace
+    binary = tmp_path / "mapped.bin"
+    binary.write_bytes(bytes(range(64)))
+    options = {"loader": "BinaryLoader", "language": "x86:LE:32:default"}
+    first = open_session(workspace, binary, **options, image_base=0x4000, entry_point=0x4004)
+    second = open_session(workspace, binary, **options, image_base=0x5000, entry_point=0x5004)
+    third = open_session(workspace, binary, **options, image_base=0x4000, entry_point=0x4008)
+    try:
+        assert len({first.key, second.key, third.key}) == 3
+        card = workspace.card(first)
+        assert card["image_base"] == "0x4000" and card["entry_point"] == "0x4004"
+        assert card["analyzed"] is False
+        assert execute(first, "int(program.getMemory().getByte(db.address(0x4004)))") == 4
+        assert execute(first, "program.getSymbolTable().isExternalEntryPoint(db.address(0x4004))")
+        assert open_session(workspace, binary, **options, image_base=0x4000, entry_point=0x4004) is first
+        bad = workspace.start_open(OpenSpec(str(binary), analyze=False, **options, entry_point=0xFFFF))
+        assert bad.done.wait(30) and bad.result["status"] == "error"
+    finally:
+        for session in (first, second, third):
+            workspace.close(session.key, False)
+
+
+def test_long_string_suffix_and_all_type_members_are_available(ghidra, tmp_path):
+    binary = tmp_path / "long-string.bin"
+    binary.write_bytes(b"A" * 2000 + b"MARKER\x00")
+    session = open_session(ghidra.workspace, binary, language="x86:LE:32:default", loader="BinaryLoader")
+    try:
+        result = execute(
+            session,
+            """
+            db.write('define string', lambda: flat.createAsciiString(db.address(0)))
+            match = db.strings('MARKER', min_length=2006)[0]
+            (len(match.value), match.value[-6:])
+        """,
+        )
+        assert result == [2006, "MARKER"]
+        assert execute(
+            session,
+            """
+            from ghidra.program.model.data import EnumDataType
+            from mecha_ghidra.api.types import data_type_model
+            kind = EnumDataType("LongEnum", 4)
+            for i in range(401):
+                kind.add("F%03d" % i, i)
+            model = data_type_model(kind)
+            (model.to_wire()["member_count"], model.members[-1]["name"], len(model.members))
+        """,
+        ) == [401, "F400", 401]
+    finally:
+        ghidra.workspace.close(session.key, False)

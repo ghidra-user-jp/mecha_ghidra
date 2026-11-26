@@ -172,3 +172,30 @@ def test_javadoc_tier(tmp_path):
     class_detail = index.search("Listing")["detail"]
     assert "from ghidra.program.model.listing import Listing" in class_detail["text"]
     assert index.search("ghidra.program.model.listing.Listing")["detail"]["name"].endswith("Listing")
+
+
+def test_inherited_search_and_same_named_methods_have_stable_ids(tmp_path):
+    (tmp_path / "docs").mkdir()
+    method = {"name": "work", "access": "public", "params": []}
+    with zipfile.ZipFile(tmp_path / "docs/GhidraAPI_javadoc.zip", "w") as archive:
+        for package, name, methods, parents in [
+            ("one", "Base", [method], []),
+            ("two", "Base", [method], []),
+            ("one", "Middle", [], ["one.Base"]),
+            ("one", "Child", [], ["one.Middle"]),
+            ("one", "Base.Work", [], []),
+        ]:
+            archive.writestr(
+                f"api/{package}/{name}.json", json.dumps({"name": name, "implements": parents, "methods": methods})
+            )
+    index = SearchIndex(ghidra_path=tmp_path)
+    index.build_javadoc()
+    detail = index.search("Child.work", scope="ghidra")["detail"]
+    assert detail["id"] == "one.Base.work" and detail["declared_by"] == "one.Base"
+    hits = index.search("work", scope="ghidra")["results"]
+    ids = {hit["id"] for hit in hits if hit["kind"] == "method"}
+    assert ids == {"one.Base.work", "two.Base.work"}
+    for lookup_id in ids:
+        assert index.search(lookup_id)["detail"]["text"].splitlines()[0] == lookup_id
+    assert index.search("one.Base.Work")["detail"]["kind"] == "class"
+    assert index.search("one.Base.work")["detail"]["kind"] == "method"

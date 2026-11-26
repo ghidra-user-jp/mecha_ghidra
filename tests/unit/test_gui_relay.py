@@ -309,6 +309,7 @@ async def test_stdio_relays_started_by_the_cli_share_one_runtime(tmp_path, mode)
             opened = await first.call_tool("open_program", {"path": "/bin/sample.exe"})
             assert opened.structured_content["status"] == "ok"
             async with Client(server, mode=mode) as second:
+                await second.call_tool("open_program", {"path": "/bin/sample.exe"})
                 shared = await second.call_tool("execute", {"code": "'second relay'"})
                 assert shared.structured_content["program"] == "/sample.exe"
                 assert shared.structured_content["result"] == "second relay"

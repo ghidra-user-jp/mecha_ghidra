@@ -170,7 +170,9 @@ def render_search(result: dict[str, Any]) -> str:
             lines.append("\n--- related:")
         for hit in hits:
             signature = f"  {hit['signature']}" if hit.get("signature") and hit["signature"] != hit["name"] else ""
-            lines.append(f"{hit['name']} [{hit['kind']}]{signature}\n    {hit.get('summary', '')}".rstrip())
+            lines.append(
+                f"{hit.get('id', hit['name'])} [{hit['kind']}]{signature}\n    {hit.get('summary', '')}".rstrip()
+            )
     for key in ("ghidra_api", "hint"):
         if result.get(key):
             lines.append(f"--- {result[key]}")

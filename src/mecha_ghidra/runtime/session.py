@@ -81,7 +81,7 @@ class ProgramSession:
         self.backend = backend
         self.settings = settings
         self.workspace = workspace
-        self.namespace: dict[str, Any] = {"__name__": "__mecha__"}
+        self.namespaces: dict[str | None, dict[str, Any]] = {}
         self.kept_sources: list[str] = []
         self.interrupter = make_interrupter()
         self.capture: Any = None
@@ -114,25 +114,37 @@ class ProgramSession:
 
     # ------------------------------------------------------------------ API context
 
+    @property
+    def namespace(self) -> dict[str, Any]:
+        owner = self.current_job.owner if self.current_job else None
+        return self.namespaces.setdefault(owner, {"__name__": "__mecha__"})
+
     def acquire_for_execution(self) -> None:
         """Hold a foreign program for the rest of this snippet, including retained db references."""
         caller = getattr(_execution_thread, "session", None)
         if caller is None or caller is self or self in caller._borrowed:
             return
-        if not self._busy.acquire(blocking=False):
-            raise MechaError(
-                BUSY,
-                f"{self.name} is in use by another call",
-                hint="Retry the cross-program operation after the other call finishes.",
-            )
-        if self.closed:
-            self._busy.release()
-            raise MechaError(PROGRAM_NOT_OPEN, f"{self.name} was closed", hint="Call open_program again.")
-        caller._borrowed.add(self)
-        self._borrower = caller
-        self.monitor = caller.monitor
+        with self.workspace._lock:
+            owner = caller.current_job.owner if caller.current_job else None
+            if owner is not None and self.key not in self.workspace.visible_keys(owner):
+                raise MechaError(PROGRAM_NOT_OPEN, f"{self.name} was closed", hint="Call open_program again.")
+            if not self._busy.acquire(blocking=False):
+                raise MechaError(
+                    BUSY,
+                    f"{self.name} is in use by another call",
+                    hint="Retry the cross-program operation after the other call finishes.",
+                )
+            if self.closed:
+                self._busy.release()
+                raise MechaError(PROGRAM_NOT_OPEN, f"{self.name} was closed", hint="Call open_program again.")
+            caller._borrowed.add(self)
+            self._borrower = caller
+            self.monitor = caller.monitor
 
     def _record_change(self, kind: str, description: str) -> None:
+        job = (self._borrower or self).current_job
+        if job:
+            job.effect(self.key, kind, description)
         if self._borrower is None:
             self._changes.append((kind, description))
         else:
@@ -229,6 +241,9 @@ class ProgramSession:
         if self.settings.read_only:
             raise MechaError(READ_ONLY, "this server runs with --read-only: programs are not saved")
         self.backend.save(self.handle, self.monitor)
+        job = (self._borrower or self).current_job
+        if job:
+            job.effect(self.key, "save")
 
     def analyze(self, *, force: bool = False) -> None:
         self.check_mutation_access()
@@ -252,7 +267,7 @@ class ProgramSession:
         namespace["program"] = namespace["currentProgram"] = self.handle.program
         namespace["flat"] = self.backend.flat_api(self.handle, self.monitor)
         namespace["monitor"] = self.monitor
-        namespace["programs"] = ProgramsView(self.workspace)
+        namespace["programs"] = ProgramsView(self.workspace, job.owner if job else None)
         namespace["search"] = self.workspace.search
         self._timeout_timer = _timer(timeout, self.interrupt, "timeout", job)
         if job is not None and job.cancel_requested:
@@ -320,7 +335,7 @@ class ProgramSession:
             return
         self.stuck = True
         reason = self.cancel_reason or "cancelled"
-        job.finish(
+        job.stopping(
             {
                 "status": reason if reason in ("timeout", "cancelled") else "cancelled",
                 "program": self.key,
@@ -352,6 +367,7 @@ class ProgramSession:
             self._busy.release()
             raise MechaError(PROGRAM_NOT_OPEN, f"{self.name} was closed", hint="Call open_program again.")
         self.current_job = job
+        job.dispatched.set()
         job.on_cancel(lambda reason: self.interrupt(reason, job))
         self._queue.put((job, fn))
         return True
@@ -359,12 +375,14 @@ class ProgramSession:
     def execute(self, code: str, *, timeout: float, max_output_chars: int) -> Callable[[Job], dict[str, Any]]:
         return lambda _job: run_snippet(self, code, timeout=timeout, max_output_chars=max_output_chars)
 
-    def busy_with(self) -> dict[str, Any] | None:
+    def busy_with(self, viewer: str | None = None) -> dict[str, Any] | None:
         owner = self._borrower or self
         job = owner.current_job
         if job is None:
             return None
         summary = job.summary()
+        if viewer is not None and job.owner != viewer:
+            summary.pop("job_id", None)
         if self.stuck:
             summary["stuck"] = True
         return summary
@@ -421,14 +439,14 @@ class ProgramSession:
         except Exception:
             pass
 
-    def close(self, *, save: bool, wait: float) -> bool:
+    def close(self, *, save: bool, wait: float, job: Job | None = None) -> bool:
         """Return whether edits existed. Keep the executor and handle usable if saving fails."""
         if not self._busy.acquire(timeout=wait):
             raise MechaError(
                 BUSY,
                 f"{self.name} is busy",
                 hint="Wait for the running job, then close again.",
-                details={"busy_with": self.busy_with()},
+                details={"busy_with": self.busy_with(job.owner if job else None)},
             )
         try:
             if self.closed:
@@ -436,6 +454,8 @@ class ProgramSession:
             unsaved = self.backend.unsaved(self.handle)
             if save and unsaved:
                 self.backend.save(self.handle, None)
+                if job:
+                    job.effect(self.key, "save")
             self.db.dispose()
             self.backend.close(self.handle, save=False)
             self.closed = True
@@ -449,22 +469,23 @@ class ProgramSession:
 class ProgramsView(Mapping):
     """``programs`` in the namespace: the ``db`` of every open program, by key or name."""
 
-    def __init__(self, workspace: Workspace):
+    def __init__(self, workspace: Workspace, owner: str | None = None):
         self._workspace = workspace
+        self._owner = owner
 
     def __getitem__(self, key: str) -> Any:
-        target = self._workspace.resolve(key)
+        target = self._workspace.resolve(key, self._owner)
         target.acquire_for_execution()
         return target.db
 
     def __iter__(self) -> Iterator[str]:
-        return iter(list(self._workspace.sessions))
+        return iter(self._workspace.visible_keys(self._owner))
 
     def __len__(self) -> int:
-        return len(self._workspace.sessions)
+        return len(self._workspace.visible_keys(self._owner))
 
     def __repr__(self) -> str:
-        return f"programs({', '.join(self._workspace.sessions)})"
+        return f"programs({', '.join(self)})"
 
 
 class Workspace:
@@ -476,19 +497,65 @@ class Workspace:
         self.jobs = jobs
         self.sessions: dict[str, ProgramSession] = {}
         self.current: str | None = None
+        self._leases: dict[str, dict[str, None]] = {}
+        self._preopened: dict[str, None] = {}
         self.search: Callable[..., Any] = _search_unavailable
         self._lock = threading.RLock()
         self._opening: dict[OpenSpec, Job] = {}
         # Serialize project binding changes; analysis runs independently on each program worker.
-        self._binding_lock = threading.Lock()
+        self._binding_lock = threading.RLock()
         self._stopping = False
 
     # ------------------------------------------------------------------ lookup
 
-    def resolve(self, program: str | None) -> ProgramSession:
+    def visible_keys(self, owner: str | None) -> list[str]:
         with self._lock:
-            sessions = dict(self.sessions)
-            current = self.current
+            if owner is None:
+                return list(self.sessions)
+            return list(self._leases.get(owner, self._preopened))
+
+    def submit_owned(self, session: ProgramSession, job: Job, run: Callable[[Job], dict[str, Any]]) -> bool:
+        with self._lock:
+            if self.sessions.get(session.key) is not session or session.key not in self.visible_keys(job.owner):
+                raise MechaError(PROGRAM_NOT_OPEN, "The program lease was closed while waiting.")
+            return session.submit(job, run, wait=0)
+
+    def release_client(self, owner: str) -> None:
+        """Release stream-owned bindings once admitted work has settled."""
+        pending = [job for job in self.jobs.running() if job.owner == owner]
+
+        def release() -> None:
+            for job in pending:
+                job.done.wait()
+            with self._lock:
+                keys = list(self._leases.get(owner, ()))
+            for key in keys:
+                try:
+                    self.close(key, None, owner)
+                except MechaError:
+                    logger.warning("Could not release client binding for %s", key, exc_info=True)
+            with self._lock:
+                if not self._leases.get(owner):
+                    self._leases.pop(owner, None)
+
+        if pending:
+            threading.Thread(target=release, name="mecha-release", daemon=True).start()
+        else:
+            release()
+
+    def resolve(self, program: str | None, owner: str | None = None) -> ProgramSession:
+        with self._lock:
+            first_access = owner is not None and owner not in self._leases and bool(self._preopened)
+        if first_access:
+            # Claim --open programs under the same lock as last-close. An existing
+            # client's execute must not wait for a different program's import.
+            with self._binding_lock, self._lock:
+                if self._preopened:
+                    self._leases.setdefault(owner, self._preopened.copy())
+        with self._lock:
+            keys = list(self.sessions) if owner is None else list(self._leases.get(owner, ()))
+            sessions = {key: self.sessions[key] for key in keys}
+            current = self.current if owner is None else next(reversed(keys), None)
         if not sessions:
             raise MechaError(
                 PROGRAM_NOT_OPEN,
@@ -506,6 +573,10 @@ class Workspace:
                 f"{session.name} is no longer open (it was closed in Ghidra)",
                 hint="Call open_program to open it again.",
             )
+        if owner is not None:
+            with self._lock:
+                if session.key not in self.visible_keys(owner):
+                    raise MechaError(PROGRAM_NOT_OPEN, "The program lease has been closed.")
         return session
 
     @staticmethod
@@ -531,6 +602,9 @@ class Workspace:
         with self._lock:
             if self.sessions.get(session.key) is session:
                 del self.sessions[session.key]
+                self._preopened.pop(session.key, None)
+                for held in self._leases.values():
+                    held.pop(session.key, None)
                 if self.current == session.key:
                     self.current = next(iter(self.sessions), None)
         session.closed = True
@@ -538,15 +612,17 @@ class Workspace:
 
     # ------------------------------------------------------------------ open
 
-    def start_open(self, spec: OpenSpec) -> Job:
+    def start_open(self, spec: OpenSpec, job: Job | None = None) -> Job:
         """Begin opening ``spec`` on a thread of its own; the returned job ends with the program card."""
         with self._lock:
             running = self._opening.get(spec)
-            if running is not None and not running.done.is_set():
+            if job is None and running is not None and not running.done.is_set():
                 return running
-            job = self.jobs.create("open_program", None, spec.path)
-            self._opening[spec] = job
+            if job is None:
+                job = self.jobs.create("open_program", None, spec.path)
+                self._opening[spec] = job
         thread = threading.Thread(target=self._open, args=(spec, job), name="mecha-open", daemon=True)
+        job.dispatched.set()
         thread.start()
         return job
 
@@ -607,10 +683,16 @@ class Workspace:
                 self.sessions[handle.key] = session
         with self._lock:
             self.current = session.key
-        job.program = session.key
+            if job.owner is not None:
+                held = self._leases.setdefault(job.owner, self._preopened.copy())
+                held.pop(session.key, None)
+                held[session.key] = None
+            else:
+                self._preopened[session.key] = None
+        job.set_program(session.key)
         if not session.submit(job, lambda _job: self._finish_open(session, spec, already_open), wait=0.0):
-            card = self.card(session)
-            card.update(status="ok", already_open=True, busy_with=session.busy_with())
+            card = self.card(session, job.owner)
+            card.update(status="ok", already_open=True, busy_with=session.busy_with(job.owner))
             job.finish(card)
 
     def _finish_open(self, session: ProgramSession, spec: OpenSpec, already_open: bool) -> dict[str, Any]:
@@ -632,9 +714,11 @@ class Workspace:
                 if job is not None:
                     job.phase = "saving"
                 backend.save(session.handle, session.monitor)
+                if job:
+                    job.effect(session.key, "save")
         elif not described.get("analyzed") and not backend.capabilities.analyze:
             analysis = "not_analyzed"
-        card = self.card(session)
+        card = self.card(session, job.owner if job else None)
         card.update(status="ok", analysis=analysis)
         if already_open:
             card["already_open"] = True
@@ -649,17 +733,19 @@ class Workspace:
 
     # ------------------------------------------------------------------ list / close
 
-    def card(self, session: ProgramSession) -> dict[str, Any]:
+    def card(self, session: ProgramSession, owner: str | None = None) -> dict[str, Any]:
         card: dict[str, Any] = {"program": session.key, "name": session.name}
         card.update(self.backend.describe(session.handle))
-        card["current"] = session.key == self.current
+        current = self.current if owner is None else next(reversed(self.visible_keys(owner)), None)
+        card["current"] = session.key == current
         card.update(session.handle.notes)
         return card
 
-    def list(self) -> dict[str, Any]:
+    def list(self, owner: str | None = None) -> dict[str, Any]:
         with self._lock:
-            sessions = list(self.sessions.values())
-            current = self.current
+            keys = self.visible_keys(owner)
+            sessions = [self.sessions[key] for key in keys]
+            current = self.current if owner is None else next(reversed(keys), None)
         programs = []
         for session in sessions:
             if not self.backend.is_open(session.handle):
@@ -673,7 +759,7 @@ class Workspace:
                         entry[field] = described[field]
             except Exception as exc:
                 entry["error"] = f"{type(exc).__name__}: {exc}"
-            busy = session.busy_with()
+            busy = session.busy_with(owner)
             if busy is not None:
                 entry["busy_with"] = busy
             programs.append(entry)
@@ -685,13 +771,27 @@ class Workspace:
         listing["programs"] = programs
         listing["project_files"] = files
         listing.update(self.backend.status())
-        opening = [job.summary() for job in self.jobs.running() if job.kind == "open_program" and job.program is None]
+        opening = [
+            job.summary()
+            for job in self.jobs.running()
+            if job.kind == "open_program"
+            and job.phase in (None, "locating", "opening", "importing")
+            and (owner is None or job.owner == owner)
+        ]
         if opening:
             listing["opening"] = opening
         return listing
 
-    def close(self, program: str | None, save: bool | None) -> dict[str, Any]:
-        session = self.resolve(program)
+    def close(
+        self, program: str | None, save: bool | None, owner: str | None = None, job: Job | None = None
+    ) -> dict[str, Any]:
+        with self._binding_lock:
+            return self._close(program, save, owner, job)
+
+    def _close(self, program: str | None, save: bool | None, owner: str | None, job: Job | None) -> dict[str, Any]:
+        session = self.resolve(program, owner)
+        if job:
+            job.set_program(session.key)
         capabilities = self.backend.capabilities
         if save and not capabilities.save_on_close:
             raise MechaError(
@@ -704,12 +804,40 @@ class Workspace:
         do_save = capabilities.save_on_close and (
             save if save is not None else (self.settings.autosave and not self.settings.read_only)
         )
-        with self._binding_lock:
-            unsaved = session.close(save=bool(do_save), wait=2.0)
-            with self._lock:
-                self.sessions.pop(session.key, None)
-                if self.current == session.key:
-                    self.current = next(iter(self.sessions), None)
+        with self._lock:
+            shared = owner is not None and any(
+                session.key in held for other, held in self._leases.items() if other != owner
+            )
+        if shared:
+            # A reader working through another lease can continue during release.
+            # Only an explicit save needs exclusive access to the program.
+            if save and not session._busy.acquire(timeout=2):
+                raise MechaError(BUSY, f"{session.name} is busy")
+            try:
+                saved = bool(save and self.backend.unsaved(session.handle))
+                if saved:
+                    self.backend.save(session.handle, None)
+                    if job:
+                        job.effect(session.key, "save")
+                with self._lock:
+                    running = (session._borrower or session).current_job
+                    if running and running.owner == owner and not running.done.is_set():
+                        raise MechaError(BUSY, f"{session.name} still has work on this lease")
+                    self._leases[owner].pop(session.key)
+                    session.namespaces.pop(owner, None)
+                    current = next(reversed(self._leases[owner]), None)
+                return {"status": "ok", "closed": session.key, "saved": saved, "current": current, "released": True}
+            finally:
+                if save:
+                    session._busy.release()
+        unsaved = session.close(save=bool(do_save), wait=2.0, job=job)
+        with self._lock:
+            self.sessions.pop(session.key, None)
+            self._preopened.pop(session.key, None)
+            for held in self._leases.values():
+                held.pop(session.key, None)
+            if self.current == session.key:
+                self.current = next(iter(self.sessions), None)
         result: dict[str, Any] = {"status": "ok", "closed": session.key, "saved": bool(do_save and unsaved)}
         if unsaved and not do_save:
             result["note"] = (
@@ -717,7 +845,7 @@ class Workspace:
                 if capabilities.gui
                 else "Unsaved changes were discarded."
             )
-        result["current"] = self.current
+        result["current"] = self.current if owner is None else next(reversed(self.visible_keys(owner)), None)
         return result
 
     def shutdown(self) -> None:
@@ -736,6 +864,8 @@ class Workspace:
                     logger.exception("could not close %s during shutdown", session.key)
             with self._lock:
                 self.sessions.clear()
+                self._leases.clear()
+                self._preopened.clear()
                 self.current = None
 
 

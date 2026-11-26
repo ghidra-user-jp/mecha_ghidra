@@ -80,9 +80,11 @@ async def test_tools_over_http(http_server):
         assert opened.structured_content["status"] == "ok"
         result = await client.call_tool("execute", {"code": "sum(range(10))"})
         assert result.structured_content["result"] == 45
-    async with Client(http_server) as second:  # state lives in the server, not in a session
+    async with Client(http_server) as second:
         again = await second.call_tool("execute", {"code": "'second client'"})
-        assert again.structured_content["program"] == "/sample.exe"
+        assert again.structured_content["error"]["type"] == "PROGRAM_NOT_OPEN"
+        resumed = await second.call_tool("execute", {"code": "1", "lease_id": opened.structured_content["lease_id"]})
+        assert resumed.structured_content["program"] == "/sample.exe"
 
 
 async def test_progress_over_http(http_server, monkeypatch):

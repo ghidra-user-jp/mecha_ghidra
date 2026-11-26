@@ -368,7 +368,13 @@ async def test_cancelling_a_request_during_admission_never_runs_it(app, monkeypa
     monkeypatch.setattr(session, "submit", observe)
     try:
         async with anyio.create_task_group() as group:
-            group.start_soon(app._execute, None, ExecuteInput(code="after_cancel = True"), time.monotonic())
+            group.start_soon(
+                app._execute,
+                None,
+                ExecuteInput(code="after_cancel = True"),
+                time.monotonic(),
+                app.jobs.create("execute", session.key),
+            )
             assert await anyio.to_thread.run_sync(waiting.wait, 3)
             group.cancel_scope.cancel()
     finally:
@@ -376,3 +382,123 @@ async def test_cancelling_a_request_during_admission_never_runs_it(app, monkeypa
     assert first.done.wait(5)
     assert pending[0].done.wait(3) and pending[0].result["status"] == "cancelled"
     assert "after_cancel" not in session.namespace
+
+
+async def test_clients_have_independent_targets_namespaces_and_close(app, mode):
+    import threading
+
+    async with Client(app.server, mode=mode) as a, Client(app.server, mode=mode) as b:
+
+        async def execute(client, code, **options):
+            return structured(await client.call_tool("execute", {"code": code, **options}))
+
+        await opened(a, "/bin/first")
+        await opened(b, "/bin/second")
+        assert (await execute(a, "1"))["program"] == "/first"
+        await opened(b, "/bin/first")
+        assert (await execute(a, "own = 7\n7"))["result"] == 7
+        assert (await execute(b, "'own' in globals()"))["result"] is False
+        assert (await execute(a, "_"))["result"] == 7
+        await execute(a, "db.write('shared change', lambda: None)")
+        assert (await execute(b, "program.changed"))["result"]
+        await execute(b, "other = programs['/first']", program="/second")
+        shared = app.backend.files["/first"]
+        shared.entered, shared.resume = threading.Event(), threading.Event()
+        async with anyio.create_task_group() as group:
+            group.start_soon(execute, a, "program.entered.set()\nprogram.resume.wait(8)")
+            try:
+                assert await anyio.to_thread.run_sync(shared.entered.wait, 3)
+                released = structured(await b.call_tool("close_program", {"save": False}))
+            finally:
+                shared.resume.set()
+        assert released["released"] and released["current"] == "/second"
+        assert (await execute(a, "own"))["result"] == 7
+        assert (await execute(b, "1", program="/first"))["error"]["type"] == "PROGRAM_NOT_OPEN"
+        assert (await execute(b, "other.write('stale binding', lambda: None)"))["error"]["type"] == "PROGRAM_NOT_OPEN"
+
+
+async def test_job_reports_worker_exit_and_commits_after_initial_timeout(monkeypatch):
+    import mecha_ghidra.runtime.session as sessions
+
+    app = make_app(reply_deadline=1)
+    monkeypatch.setattr(sessions, "JAVA_INTERRUPT_GRACE_SECONDS", 0.01)
+    monkeypatch.setattr(sessions, "ABANDON_GRACE_SECONDS", 0.01)
+    try:
+        async with Client(app.server) as client:
+            await opened(client)
+            result = structured(
+                await client.call_tool(
+                    "execute",
+                    {
+                        "code": "import time\ndb.write('first edit', lambda: None)\ntime.sleep(.55)",
+                        "timeout_seconds": 0.15,
+                    },
+                )
+            )
+            assert result["status"] == "running" and result["still_running"]
+            done = structured(await client.call_tool("job", {"job_id": result["job_id"]}))
+            assert done["status"] == "timeout" and not done.get("still_running")
+            assert done["changes"][0]["count"] == 1 and done["unsaved"]
+    finally:
+        app.shutdown()
+
+
+async def test_operation_receipts_survive_restart_and_block_reexecution(tmp_path):
+    import subprocess
+    import sys
+    from uuid import uuid4
+
+    app = make_app(project_location=tmp_path)
+    operation = uuid4().hex
+    arguments = {
+        "operation_id": operation,
+        "program": "/sample.exe",
+        "code": "db.write('change', lambda: None)\ndb.save()\n99",
+    }
+    try:
+        async with Client(app.server) as client:
+            await opened(client)
+            first = structured(await client.call_tool("execute", arguments))
+            assert first["result"] == 99 and first["operation_id"] == operation
+            retry = structured(await client.call_tool("execute", arguments))
+            assert retry["result"] == 99 and len(app.backend.undo_stack) == 1
+            conflict = structured(await client.call_tool("execute", dict(arguments, code="123")))
+            assert conflict["error"]["type"] == "OPERATION_ID_CONFLICT"
+    finally:
+        app.shutdown()
+    # Exit the disposable server inside the snippet after its transaction commits.
+    interrupted = uuid4().hex
+    crash = """
+import sys
+from pathlib import Path
+import anyio
+from mcp import Client
+from tests.wire.test_server import make_app, opened
+
+async def run():
+    app = make_app(project_location=Path(sys.argv[1]))
+    async with Client(app.server) as client:
+        await opened(client)
+        await client.call_tool("execute", {"operation_id":sys.argv[2],
+            "code":"import os\\ndb.write('change', lambda: None)\\nos._exit(77)"})
+
+anyio.run(run)
+"""
+    stopped = subprocess.run([sys.executable, "-c", crash, str(tmp_path), interrupted], timeout=30)
+    assert stopped.returncode == 77
+    restarted = make_app(project_location=tmp_path)
+    try:
+        async with Client(restarted.server) as client:
+            receipt = structured(await client.call_tool("job", {"job_id": operation}))
+            assert receipt["receipt"] and receipt["program"] == "/sample.exe"
+            assert receipt["status"] == "ok" and receipt["unsaved"] is False
+            assert {e["kind"] for e in receipt["effects"]} == {"write", "save"}
+            history = structured(await client.call_tool("job", {"job_id": operation, "action": "history"}))
+            assert [(e["kind"], e["description"]) for e in history["events"]] == [("write", "change"), ("save", "")]
+            assert "result" not in receipt and "code" not in receipt
+            assert structured(await client.call_tool("execute", arguments))["receipt"]
+            unknown = structured(await client.call_tool("job", {"job_id": interrupted}))
+            assert unknown["error"]["type"] == "OPERATION_OUTCOME_UNKNOWN"
+            assert unknown["effects"] == [{"program": "/sample.exe", "kind": "write", "count": 1}]
+    finally:
+        restarted.shutdown()

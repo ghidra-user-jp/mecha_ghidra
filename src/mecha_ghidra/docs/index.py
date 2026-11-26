@@ -179,9 +179,20 @@ class Entry:
     weight: float = 1.0
     source: tuple[str, str] | None = field(default=None, repr=False)  # (zip member, method name)
     keywords: str = ""
+    parents: tuple[str, ...] = ()
+
+    @property
+    def lookup_id(self) -> str:
+        if self.kind == "method":
+            return f"{self.detail}.{self.name.rsplit('.', 1)[-1]}"
+        return self.name
 
     def hit(self) -> dict[str, Any]:
         hit = {"name": self.name, "kind": self.kind, "summary": self.summary}
+        if self.source:
+            hit["id"] = self.lookup_id
+            if self.kind == "method":
+                hit["declared_by"] = self.detail
         if self.signature:
             hit["signature"] = self.signature
         return hit
@@ -399,6 +410,11 @@ def javadoc_entries(zip_path: Path) -> list[Entry]:
                     detail=" ".join(grouped),
                     weight=prior,
                     source=(member, ""),
+                    parents=tuple(
+                        str(parent).split("<", 1)[0]
+                        for parent in [data.get("extends"), *(data.get("implements") or ())]
+                        if parent
+                    ),
                 )
             )
             for method_name, overloads in grouped.items():
@@ -548,8 +564,25 @@ class SearchIndex:
     # ---- queries
 
     def _exact(self, query: str, scope: str) -> Entry | None:
-        key = query.strip().strip("`").rstrip("()").lower()
+        spelling = query.strip().strip("`").rstrip("()")
+        key = spelling.lower()
         candidates = self._by_name.get(key, [])
+        if not candidates and scope in ("all", "ghidra") and "." in key:
+            receiver, method = key.rsplit(".", 1)
+            classes = [entry for entry in self._by_name.get(receiver, ()) if entry.kind == "class"]
+            seen = set()
+            while classes and not candidates:
+                parents = {parent.lower() for entry in classes for parent in entry.parents} - seen
+                seen.update(parents)
+                candidates = [
+                    entry
+                    for parent in sorted(parents)
+                    for entry in self._by_name.get(f"{parent}.{method}", ())
+                    if entry.kind == "method"
+                ]
+                classes = [
+                    entry for parent in parents for entry in self._by_name.get(parent, ()) if entry.kind == "class"
+                ]
         if scope == "api":
             candidates = [entry for entry in candidates if entry.kind in ("api", "note")]
         elif scope == "recipes":
@@ -558,7 +591,10 @@ class SearchIndex:
             candidates = [entry for entry in candidates if entry.kind in ("class", "method")]
         if not candidates:
             return None
-        return max(candidates, key=lambda entry: (entry.kind in ("api", "note", "recipe"), entry.weight))
+        return max(
+            candidates,
+            key=lambda entry: (entry.lookup_id == spelling, entry.kind in ("api", "note", "recipe"), entry.weight),
+        )
 
     def detail(self, entry: Entry) -> str:
         if entry.source is not None and self._zip is not None:
@@ -610,6 +646,10 @@ class SearchIndex:
         exact = self._exact(query, scope)
         if exact is not None:
             result["detail"] = {"name": exact.name, "kind": exact.kind, "text": self.detail(exact)}
+            if exact.source:
+                result["detail"]["id"] = exact.lookup_id
+                if exact.kind == "method":
+                    result["detail"]["declared_by"] = exact.detail
         elif re.fullmatch(r"[A-Za-z_][\w$]*(\.[A-Za-z_][\w$]*)+", query.strip()):
             reflected = _reflect(query.strip())
             if reflected:
@@ -625,7 +665,7 @@ class SearchIndex:
         if not hits and "detail" not in result:
             result["hint"] = "Try fewer or different words, or an exact name such as 'db.strings' or 'DecompInterface'."
         elif hits:
-            result["hint"] = "Pass an exact name (e.g. a result's name) to get its full text."
+            result["hint"] = "Pass a result's id (or name if it has no id) to get its full text."
         return result
 
 

@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, TypeVar
 
 from mecha_ghidra.api.functions import count_functions
+from mecha_ghidra.api.refs import to_address
 from mecha_ghidra.config import Settings
 from mecha_ghidra.errors import (
     OPEN_TRANSACTION,
@@ -43,6 +44,8 @@ MAX_PROJECT_FILES = 500
 _PROJECT_PREFERENCES = ("LastOpenedProject", "RecentProjects", "ViewedProjects", "ServerInfo")
 MAX_CARD_ENTRY_POINTS = 8
 PROGRAM_CONTENT_TYPE = "Program"
+RAW_BASE = "Mecha Raw Image Base"
+RAW_ENTRY = "Mecha Raw Entry Point"
 
 
 # --------------------------------------------------------------------------- program helpers (shared with the GUI backend)
@@ -94,6 +97,9 @@ def describe_program(handle: ProgramHandle) -> dict[str, Any]:
             break
     if entries:
         card["entry_points"] = entries
+    entry = program.getOptions(program.PROGRAM_INFO)
+    if entry.contains(RAW_ENTRY):
+        card["entry_point"] = str(entry.getString(RAW_ENTRY, ""))
     shared = shared_state(handle.domain_file)
     if shared is not None:
         card["shared"] = shared
@@ -348,7 +354,19 @@ class HeadlessBackend:
             if loader_format is None:
                 raise MechaError("IMPORT_FAILED", f"unknown loader {spec.loader!r}")
 
-        def matches_options(metadata: Any) -> bool:
+        def matches_options(metadata: Any, *, file_import: bool = False) -> bool:
+            if file_import or spec.image_base is not None or spec.entry_point is not None:
+                if metadata.get(RAW_ENTRY) != (hex(spec.entry_point) if spec.entry_point is not None else None):
+                    return False
+                recorded_base = metadata.get(RAW_BASE)
+                if spec.image_base is not None and recorded_base is None:
+                    return False
+                if str(recorded_base or "0x0") != hex(spec.image_base or 0):
+                    return False
+                if (spec.image_base is not None or spec.entry_point is not None) and str(
+                    metadata.get("Executable Format")
+                ) != "Raw Binary":
+                    return False
             return (
                 (not spec.language or str(metadata.get("Language ID")).split(" ", 1)[0] == spec.language)
                 and (not spec.compiler or str(metadata.get("Compiler ID")) == spec.compiler)
@@ -356,7 +374,13 @@ class HeadlessBackend:
             )
 
         def project_path(item: Any) -> str:
-            if (spec.language or spec.compiler or spec.loader) and not matches_options(item.getMetadata()):
+            if (
+                spec.language
+                or spec.compiler
+                or spec.loader
+                or spec.image_base is not None
+                or spec.entry_point is not None
+            ) and not matches_options(item.getMetadata()):
                 raise MechaError(
                     "IMPORT_OPTIONS_MISMATCH",
                     f"{item.getPathname()} was imported with different options",
@@ -380,7 +404,7 @@ class HeadlessBackend:
             if str(item.getContentType()) != PROGRAM_CONTENT_TYPE:
                 continue
             metadata = item.getMetadata()
-            if str(metadata.get("Executable SHA256")) == digest and matches_options(metadata):
+            if str(metadata.get("Executable SHA256")) == digest and matches_options(metadata, file_import=True):
                 return str(item.getPathname())
         return None
 
@@ -433,6 +457,26 @@ class HeadlessBackend:
             loaded = results.getPrimary()
             if loaded is None:
                 raise MechaError("IMPORT_FAILED", f"Ghidra produced no program for {path.name}")
+            if spec.image_base is not None or spec.entry_point is not None:
+                program = loaded.getDomainObject()
+                if str(program.getExecutableFormat()) != "Raw Binary":
+                    raise MechaError("IMPORT_FAILED", "image_base and entry_point require the raw BinaryLoader")
+                tx = program.startTransaction("Configure raw import")
+                commit = False
+                try:
+                    options = program.getOptions(program.PROGRAM_INFO)
+                    if spec.image_base is not None:
+                        program.setImageBase(to_address(program, spec.image_base), True)
+                    options.setString(RAW_BASE, hex(spec.image_base or 0))
+                    if spec.entry_point is not None:
+                        address = to_address(program, spec.entry_point)
+                        if not program.getMemory().contains(address):
+                            raise MechaError("IMPORT_FAILED", "entry_point is outside the loaded raw image")
+                        program.getSymbolTable().addExternalEntryPoint(address)
+                        options.setString(RAW_ENTRY, hex(spec.entry_point))
+                    commit = True
+                finally:
+                    program.endTransaction(tx, commit)
             return loaded.save(monitor)
         finally:
             results.close()

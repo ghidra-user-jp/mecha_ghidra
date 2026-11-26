@@ -106,7 +106,7 @@ claude mcp add --transport http mecha_ghidra http://127.0.0.1:8081/mcp
 
 ## `execute` の動作
 
-**使える名前。** `db`（API）、`program` / `currentProgram`（Ghidraの `Program`）、`flat`（`FlatProgramAPI`）、`monitor`（その呼び出しの `TaskMonitor`）、`programs`（開いている各プログラムの `db`）、`search(query)`、`_`（直前の結果）です。`from ghidra… import …` も使えます。変数、import、定義した関数は、プログラムごとに呼び出しをまたいで残ります。
+**使える名前。** `db`（API）、`program` / `currentProgram`（Ghidraの `Program`）、`flat`（`FlatProgramAPI`）、`monitor`（その呼び出しの `TaskMonitor`）、`programs`（開いている各プログラムの `db`）、`search(query)`、`_`（直前の結果）です。`from ghidra… import …` も使えます。変数、import、定義した関数は、クライアントの使用権（lease）とプログラムの組み合わせごとに残ります。
 
 `programs[name]` で別のプログラムを参照すると、そのコードの実行が終わるまで対象を確保します。他の呼び出しが使用中なら `BUSY` が返るので、その終了後に再試行できます。編集は `execute` の実行スレッドか、その `db.write` コールバックで行います。別スレッドで計算した場合は、結果を実行スレッドへ返して編集します。フォルダを含むプロジェクトパスは指定先にだけ一致します。
 
@@ -119,6 +119,22 @@ claude mcp add --transport http mecha_ghidra http://127.0.0.1:8081/mcp
 <a id="long-calls"></a>
 
 **長い呼び出し。** `timeout_seconds`（既定120）でコードを止めます。変数は残ります。応答期限の時点で実行中の呼び出しは `running` と `job_id` を返し、`job` で結果を待つか取り消します。プログラムが処理中のあいだ、同じプログラムへの別の呼び出しは期限まで待ち、それでも空かなければ `busy` を返します。ほかのプログラムには影響しません。
+
+### プログラムの共有と、途切れた編集の照会
+
+`open_program` で開いたプログラムが、そのクライアントの既定の対象になります。別のクライアントも同じプログラムを開くと、Ghidra の編集結果を共有できます。変数と直前の結果は各クライアントに属します。`close_program` は自分の使用権を解放し、ヘッドレスの自動保存とプログラムの破棄は最後の使用権を閉じたときに行います。共有中でも `save=true` を明示すると保存できます。
+
+HTTP では `mecha_lease` Cookie を保持します。Cookie を保存しないクライアントでは、`open_program` が返す `lease_id` を以後のプログラム操作に渡してください。同じ ID を保持すると HTTP の再接続後も作業を再開できます。使用権と操作の ID は手元で管理し、作業を終えたプログラムは閉じてください。
+
+編集の前に UUID を生成して `execute` の `operation_id` に渡すと、応答が途切れても `job(job_id=operation_id)` で照会できます。`open_program` と `close_program` にも指定できます。同じ ID・同じ引数の再送は元の結果を返し、異なる引数で同じ ID を使うと `OPERATION_ID_CONFLICT` になります。
+
+割り込み後もワーカーが動いている間は `running` と `still_running=true` が返ります。同じ ID で終了まで追跡でき、最終応答でタイムアウト・取り消しと観測できた変更を確認できます。再起動後は、プロジェクトの隣にある `.<project>.mecha-operations.sqlite3` の記録から対象・最終状態・観測済みの編集と保存の件数を照会します。最終記録より先にプロセスが終了した場合は `OPERATION_OUTCOME_UNKNOWN` になります。新しい編集を送る前にプログラムの状態を確認してください。`job(job_id=operation_id, action="history")` では、記録した編集と保存を短い説明付きで時系列に確認できます。続きがある場合は `next_offset` を `offset` に渡すと次の50件を取得できます。再起動後に作業を続けるには、新しい操作 ID でプログラムを開き直します。履歴に保存するのはメタデータです。Ghidra API を直接使った編集は `db` の操作別件数に含まれない場合があります。
+
+### raw イメージと API の検索
+
+raw ファイルでは言語と `loader="BinaryLoader"` を指定します。`image_base` と `entry_point` には整数または `0x` 文字列で絶対番地を渡せます。配置と開始点は自動解析の前に適用されます。開始点にはロード範囲内の番地を指定します。同じバイト列でも配置や開始点が異なれば別のプログラムになります。
+
+Java メソッドの検索結果には、同じ宣言を再度取得できる完全修飾の `id` が付きます。`Program.startTransaction` のような検索は継承元も調べ、宣言元を `declared_by` に返します。定義済み文字列の検索は値全体が対象です。型の詳細は `member_count` と全メンバーを持ちます。応答の文字数上限を超えた場合は、型モデルを返した直後に `_.members[400:450]` のように切り出せます。
 
 ## 書き込み
 

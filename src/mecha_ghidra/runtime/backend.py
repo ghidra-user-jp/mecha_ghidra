@@ -33,6 +33,8 @@ class OpenSpec:
     language: str | None = None
     compiler: str | None = None
     loader: str | None = None
+    image_base: int | None = None
+    entry_point: int | None = None
 
 
 @dataclass

@@ -8,8 +8,6 @@ from mecha_ghidra.api.functions import compile_pattern
 from mecha_ghidra.api.models import String
 from mecha_ghidra.api.refs import address_to_int
 
-MAX_VALUE_CHARS = 2_000
-
 
 def _string_of(data: Any) -> String | None:
     from ghidra.program.model.data import StringDataInstance
@@ -25,7 +23,7 @@ def _string_of(data: Any) -> String | None:
         return None
     return String(
         address=address,
-        value=str(value)[:MAX_VALUE_CHARS],
+        value=str(value),
         length=int(data.getLength()),
         type=str(data.getDataType().getName()),
         raw=data,

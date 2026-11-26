@@ -16,6 +16,8 @@ from __future__ import annotations
 import importlib.metadata
 import logging
 import time
+import uuid
+from contextlib import asynccontextmanager
 from typing import Any
 
 import anyio
@@ -41,10 +43,12 @@ from mecha_ghidra.docs.index import SearchIndex, recipe_sources, split_recipe
 from mecha_ghidra.errors import BUSY, GUI_UNSUPPORTED, MechaError
 from mecha_ghidra.runtime.backend import Backend, OpenSpec
 from mecha_ghidra.runtime.jobs import Job, JobRegistry
+from mecha_ghidra.runtime.operations import OperationLog
 from mecha_ghidra.runtime.session import Workspace
 from mecha_ghidra.runtime.startup import StartupGate
 from mecha_ghidra.server.envelope import error_envelope, to_call_result
 from mecha_ghidra.server.tools import INSTRUCTIONS, ToolDef, build_tools
+from mecha_ghidra.server.transports import http_lease
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +75,10 @@ class MechaServer:
         self.settings = settings
         self.backend = backend
         self.gate = gate or StartupGate()
-        self.jobs = JobRegistry()
+        directory = getattr(backend, "project_dir", settings.project_location)
+        project_name = getattr(backend, "project_name", settings.project_name)
+        self.operations = OperationLog(directory / f".{project_name}.mecha-operations.sqlite3" if directory else None)
+        self.jobs = JobRegistry(self.operations)
         self.workspace = Workspace(backend, settings, self.jobs)
         self.index = SearchIndex(settings.features(), settings.ghidra_path)
         self.workspace.search = self.search_from_code
@@ -91,6 +98,7 @@ class MechaServer:
             version=package_version(),
             title="Mecha Ghidra",
             instructions=INSTRUCTIONS,
+            lifespan=self._lifespan,
             on_list_tools=self.handle_list_tools,
             on_call_tool=self.handle_call_tool,
             on_list_resources=self.handle_list_resources,
@@ -99,6 +107,17 @@ class MechaServer:
         )
 
     # ------------------------------------------------------------------ MCP handlers
+
+    @asynccontextmanager
+    async def _lifespan(self, _server: Any):
+        owner = uuid.uuid4().hex
+        try:
+            yield owner
+        finally:
+            await anyio.to_thread.run_sync(self.workspace.release_client, owner)
+
+    def _owner(self, context: Any, arguments: Any) -> str:
+        return arguments.lease_id or http_lease.get() or context.lifespan_context
 
     async def handle_list_tools(self, _context: Any, _params: Any) -> ListToolsResult:
         return self._tool_list
@@ -125,18 +144,34 @@ class MechaServer:
             }
             return to_call_result(name, result, self._validators[name])
         started = time.monotonic()
+        job = None
         try:
+            if name in ("execute", "open_program", "close_program"):
+                owner = self._owner(context, arguments)
+                job, previous = self.jobs.accept(name, arguments.model_dump(), owner)
+                if previous is not None:
+                    return to_call_result(name, previous, self._validators[name])
             if tool.needs_ghidra:
                 wait = min(STARTUP_WAIT_SECONDS, self._deadline() or STARTUP_WAIT_SECONDS)
                 await anyio.to_thread.run_sync(self.gate.wait, wait, abandon_on_cancel=True)
-            result = await self._handlers[name](context, arguments, started)
+            if job:
+                result = await self._handlers[name](context, arguments, started, job)
+                result = dict(result, operation_id=job.id)
+                if name == "open_program":
+                    result["lease_id"] = job.owner
+            else:
+                result = await self._handlers[name](context, arguments, started)
         except MechaError as exc:
             result = error_envelope(exc)
         except anyio.get_cancelled_exc_class():
+            if job is not None and not job.dispatched.is_set():
+                job.finish({"status": "cancelled", "note": "Cancelled before dispatch."})
             raise
         except Exception as exc:
             logger.exception("%s failed", name)
             result = error_envelope(exc)
+        if job and result.get("status") == "error" and not job.done.is_set():
+            job.finish(result)
         result.setdefault("elapsed_ms", int((time.monotonic() - started) * 1000))
         return to_call_result(name, result, self._validators[name])
 
@@ -197,26 +232,30 @@ class MechaServer:
         deadline = self._deadline()
         return None if deadline is None else max(0.0, deadline - (time.monotonic() - started))
 
-    async def _await_job(self, context: Any, job: Job, wait: float | None) -> dict[str, Any]:
+    async def _await_job(self, context: Any, job: Job, wait: float | None, *, follow: bool = False) -> dict[str, Any]:
         """Wait for ``job`` up to ``wait`` seconds, sending progress; then answer ``running``."""
         began = time.monotonic()
+        ready = job.done if follow else job.reply_ready
         try:
-            while not job.done.is_set():
+            while not ready.is_set():
                 remaining = None if wait is None else wait - (time.monotonic() - began)
                 if remaining is not None and remaining <= 0:
                     break
                 slice_seconds = (
                     PROGRESS_INTERVAL_SECONDS if remaining is None else min(PROGRESS_INTERVAL_SECONDS, remaining)
                 )
-                finished = await anyio.to_thread.run_sync(job.done.wait, slice_seconds, abandon_on_cancel=True)
+                finished = await anyio.to_thread.run_sync(ready.wait, slice_seconds, abandon_on_cancel=True)
                 if not finished:
                     await self._progress(context, job)
         except anyio.get_cancelled_exc_class():
             # The client cancelled the request (stdio) or went away (HTTP stream): stop the work too.
-            job.cancel("cancelled")
+            if not follow:
+                job.cancel("cancelled")
             raise
         if job.done.is_set() and job.result is not None:
             return dict(job.result)
+        if job.interim:
+            return dict(job.interim)
         running: dict[str, Any] = {
             "status": "running",
             "job_id": job.id,
@@ -239,12 +278,12 @@ class MechaServer:
 
     # ------------------------------------------------------------------ tools
 
-    async def _execute(self, context: Any, arguments: Any, started: float) -> dict[str, Any]:
+    async def _execute(self, context: Any, arguments: Any, started: float, job: Job) -> dict[str, Any]:
         settings = self.settings
         timeout = min(arguments.timeout_seconds or settings.default_timeout, settings.max_timeout)
         max_chars = arguments.max_output_chars or settings.max_output_chars
-        session = await anyio.to_thread.run_sync(self.workspace.resolve, arguments.program)
-        job = self.jobs.create("execute", session.key)
+        session = await anyio.to_thread.run_sync(self.workspace.resolve, arguments.program, job.owner)
+        job.set_program(session.key)
         runner = session.execute(arguments.code, timeout=timeout, max_output_chars=max_chars)
         remaining = self._remaining(started)
         deadline = time.monotonic() + (timeout if remaining is None else remaining)
@@ -256,11 +295,11 @@ class MechaServer:
                     result = {"status": "cancelled", "program": session.key}
                     job.finish(result)
                     return result
-                if session.submit(job, runner, wait=0):
+                if self.workspace.submit_owned(session, job, runner):
                     break
                 left = deadline - time.monotonic()
                 if left <= 0:
-                    busy = session.busy_with() or {}
+                    busy = session.busy_with(job.owner) or {}
                     result = {
                         "status": "busy",
                         "program": session.key,
@@ -293,12 +332,21 @@ class MechaServer:
         result.pop("status", None)
         return result
 
-    async def _open_program(self, context: Any, arguments: Any, started: float) -> dict[str, Any]:
+    async def _open_program(self, context: Any, arguments: Any, started: float, job: Job) -> dict[str, Any]:
         capabilities = self.backend.capabilities
-        if not capabilities.import_files and (arguments.language or arguments.compiler or arguments.loader):
+        if not capabilities.import_files and any(
+            value is not None
+            for value in (
+                arguments.language,
+                arguments.compiler,
+                arguments.loader,
+                arguments.image_base,
+                arguments.entry_point,
+            )
+        ):
             raise MechaError(
                 GUI_UNSUPPORTED,
-                "language, compiler and loader apply to imports, and the GUI backend does not import files",
+                "language, compiler, loader, image_base and entry_point apply only to headless imports",
                 hint="Ask the user to import the file in Ghidra (File > Import File), then open it by its project path.",
             )
         if not capabilities.analyze and arguments.analyze:
@@ -313,26 +361,54 @@ class MechaServer:
             language=arguments.language,
             compiler=arguments.compiler,
             loader=arguments.loader,
+            image_base=arguments.image_base,
+            entry_point=arguments.entry_point,
         )
-        job = await anyio.to_thread.run_sync(self.workspace.start_open, spec)
+        await anyio.to_thread.run_sync(self.workspace.start_open, spec, job)
         return await self._await_job(context, job, self._remaining(started))
 
     async def _list_programs(self, _context: Any, _arguments: Any, _started: float) -> dict[str, Any]:
-        listing = await anyio.to_thread.run_sync(self.workspace.list)
-        running = [job.summary() for job in self.jobs.running()]
+        owner = self._owner(_context, _arguments)
+        listing = await anyio.to_thread.run_sync(self.workspace.list, owner)
+        running = [job.summary() for job in self.jobs.running() if job.owner == owner]
         if running:
             listing["jobs"] = running
         return listing
 
-    async def _close_program(self, _context: Any, arguments: Any, _started: float) -> dict[str, Any]:
-        return await anyio.to_thread.run_sync(self.workspace.close, arguments.program, arguments.save)
+    async def _close_program(self, _context: Any, arguments: Any, _started: float, job: Job) -> dict[str, Any]:
+        def close() -> dict[str, Any]:
+            job.dispatched.set()
+            if job.cancel_requested:
+                result = {"status": "cancelled"}
+                job.finish(result)
+                return result
+            result = self.workspace.close(arguments.program, arguments.save, job.owner, job)
+            job.finish(result)
+            return result
+
+        return await anyio.to_thread.run_sync(close)
 
     async def _job(self, context: Any, arguments: Any, started: float) -> dict[str, Any]:
-        job = self.jobs.get(arguments.job_id)
+        if arguments.action == "history":
+            receipt = self.operations.receipt(arguments.job_id, offset=arguments.offset)
+            if receipt is None:
+                raise MechaError("JOB_NOT_FOUND", "No durable operation has this ID.")
+            if receipt.get("error", {}).get("type") == "OPERATION_OUTCOME_UNKNOWN":
+                if any(job.id == arguments.job_id for job in self.jobs.running()):
+                    receipt.pop("error")
+                    receipt["status"] = "running"
+            return receipt
+        try:
+            job = self.jobs.get(arguments.job_id)
+        except MechaError:
+            receipt = self.operations.receipt(arguments.job_id)
+            if receipt is None:
+                raise
+            return receipt
         remaining = self._remaining(started)
         if arguments.action == "cancel":
             requested = job.cancel("cancelled")
-            result = await self._await_job(context, job, CANCEL_SETTLE_SECONDS)
+            result = await self._await_job(context, job, CANCEL_SETTLE_SECONDS, follow=True)
             if result.get("status") == "running":
                 result["hint"] = (
                     "Cancel was requested; the work has not stopped yet (it may be inside a long Java call). "
@@ -344,7 +420,7 @@ class MechaServer:
         wait = remaining
         if arguments.wait_seconds is not None:
             wait = arguments.wait_seconds if remaining is None else min(arguments.wait_seconds, remaining)
-        return await self._await_job(context, job, wait)
+        return await self._await_job(context, job, wait, follow=True)
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -365,6 +441,7 @@ class MechaServer:
             self.backend.shutdown()
         except Exception:
             logger.exception("backend shutdown failed")
+        self.operations.close()
 
 
 __all__ = ["API_RESOURCE", "RECIPES_RESOURCE", "RECIPE_TEMPLATE", "MechaServer", "package_version"]

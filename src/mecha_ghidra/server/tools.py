@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from mcp.types import Tool, ToolAnnotations
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from mecha_ghidra.config import MAX_OUTPUT_CHARS_LIMIT, Settings
 from mecha_ghidra.docs.digest import build_digest
@@ -31,11 +31,27 @@ class _Input(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class ExecuteInput(_Input):
+class LeaseInput(_Input):
+    lease_id: str | None = Field(
+        default=None,
+        pattern=r"^[a-f0-9]{32}$",
+        description="Reuse the lease from open_program on clients without cookies.",
+    )
+
+
+class OperationInput(LeaseInput):
+    operation_id: str | None = Field(
+        default=None,
+        pattern=r"^[A-Za-z0-9_-]{16,80}$",
+        description="Unique caller-generated ID for retry-safe execution and recovery via job(job_id=operation_id).",
+    )
+
+
+class ExecuteInput(OperationInput):
     code: str = Field(
         description=(
             "Python source. The value of the last expression (or of a variable named `result`) is returned, "
-            "along with print() output. Variables, imports and functions persist for the program between calls."
+            "along with print() output. Variables, imports and functions persist for this lease and program."
         )
     )
     program: str | None = Field(
@@ -72,7 +88,7 @@ class SearchInput(_Input):
     limit: int = Field(default=8, ge=1, le=30, description="Maximum number of hits.")
 
 
-class OpenProgramInput(_Input):
+class OpenProgramInput(OperationInput):
     path: str = Field(
         min_length=1,
         description=(
@@ -91,13 +107,28 @@ class OpenProgramInput(_Input):
     loader: str | None = Field(
         default=None, description="Loader class name for an import, e.g. 'BinaryLoader' for a raw image."
     )
+    image_base: int | None = Field(
+        default=None, ge=0, le=2**64 - 1, description="Raw image load address (integer or 0x hex)."
+    )
+    entry_point: int | None = Field(
+        default=None, ge=0, le=2**64 - 1, description="Raw image entry address, applied before analysis."
+    )
+
+    @field_validator("image_base", "entry_point", mode="before", json_schema_input_type=int | str | None)
+    @classmethod
+    def parse_address(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return int(value, 16 if value.lower().startswith("0x") else 10)
+        if isinstance(value, (bool, float)):
+            raise ValueError("expected an integer address")
+        return value
 
 
-class ListProgramsInput(_Input):
+class ListProgramsInput(LeaseInput):
     pass
 
 
-class CloseProgramInput(_Input):
+class CloseProgramInput(OperationInput):
     program: str | None = Field(default=None, description="Program to close. Default: the current program.")
     save: bool | None = Field(
         default=None,
@@ -106,8 +137,12 @@ class CloseProgramInput(_Input):
 
 
 class JobInput(_Input):
-    job_id: str = Field(min_length=1, description="The job_id from a result with status 'running'.")
-    action: Literal["wait", "cancel"] = Field(default="wait", description="Wait for the result, or stop the work.")
+    job_id: str = Field(min_length=1, description="A live job_id or a durable operation_id, including after restart.")
+    action: Literal["wait", "cancel", "history"] = Field(
+        default="wait",
+        description="Wait, request cancellation, or read the durable receipt and ordered edit/save events.",
+    )
+    offset: int = Field(default=0, ge=0, le=2**63 - 1, description="For history: start at this event (50 per page).")
     wait_seconds: float | None = Field(
         default=None, ge=0, description="How long to wait for the result before answering 'running' again."
     )
@@ -140,6 +175,7 @@ def _result_schema(properties: dict[str, Any]) -> dict[str, Any]:
         "status": {"type": "string", "enum": STATUS_VALUES},
         "error": _ERROR_SCHEMA,
         "job_id": {"type": "string"},
+        "operation_id": {"type": "string"},
         "elapsed_ms": {"type": "integer"},
         "hint": {"type": "string"},
     }
@@ -174,6 +210,8 @@ EXECUTION_SCHEMA = _result_schema(
         "open_transaction": {"type": "object"},
         "stray_threads": {"type": "array", "items": {"type": "string"}},
         "still_running": {"type": "boolean"},
+        "receipt": {"type": "boolean"},
+        "effects": {"type": "array", "items": {"type": "object"}},
         "busy_with": {"type": "object"},
         "phase": {"type": "string"},
         "kind": {"type": "string"},
@@ -188,6 +226,9 @@ PROGRAM_SCHEMA = _result_schema(
         "function_count": {"type": "integer"},
         "analyzed": {"type": "boolean"},
         "analysis": {"type": "string"},
+        "lease_id": {"type": "string"},
+        "image_base": {"type": "string"},
+        "entry_point": {"type": "string"},
         "phase": {"type": "string"},
     }
 )
@@ -300,7 +341,7 @@ def build_tools(settings: Settings, capabilities: Capabilities) -> list[ToolDef]
             (
                 "Look up how to do something before writing code: the db API, ready-made recipes (task snippets for "
                 "execute) and the whole Ghidra Java API. A task phrase returns short hits; an exact name returns its "
-                "full text (signature, documentation, or the recipe's code)."
+                "full text (signature, documentation, or the recipe's code). Use a Java hit's id for its exact declaration."
             ),
             SearchInput,
             SEARCH_SCHEMA,
@@ -348,10 +389,10 @@ def build_tools(settings: Settings, capabilities: Capabilities) -> list[ToolDef]
         ),
         tool(
             "job",
-            "Follow up a running call",
+            "Look up an operation",
             (
-                "Follow up a call that answered status 'running': wait for its result (the default) or cancel it. "
-                "The result has the same shape as the original call's."
+                "Use the job_id or operation_id to wait for a result, request cancellation, or read the "
+                "edit and save history. After a restart or result eviction, the stored receipt is available."
             ),
             JobInput,
             EXECUTION_SCHEMA,

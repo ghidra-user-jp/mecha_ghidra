@@ -12,7 +12,6 @@ from mecha_ghidra.errors import MechaError
 if TYPE_CHECKING:
     from mecha_ghidra.api.database import Database
 
-MAX_MEMBERS = 400
 DEFAULT_FIND_LIMIT = 200
 
 
@@ -37,8 +36,6 @@ def data_type_model(raw: Any, *, members: bool = True) -> DataType:
     if members and kind in ("struct", "union"):
         listed = []
         for component in raw.getDefinedComponents():
-            if len(listed) >= MAX_MEMBERS:
-                break
             listed.append(
                 {
                     "offset": int(component.getOffset()),
@@ -48,7 +45,7 @@ def data_type_model(raw: Any, *, members: bool = True) -> DataType:
                 }
             )
     elif members and kind == "enum":
-        listed = [{"name": str(name), "value": int(raw.getValue(name))} for name in list(raw.getNames())[:MAX_MEMBERS]]
+        listed = [{"name": str(name), "value": int(raw.getValue(name))} for name in raw.getNames()]
     return DataType(
         name=str(raw.getName()),
         path=str(raw.getPathName()),

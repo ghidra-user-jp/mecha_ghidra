@@ -35,7 +35,7 @@ Commands: `mecha_ghidra` (serve), `mecha_ghidra api` (print the API summary the 
 
 **stdio.** The client starts and stops the server. Start-up does not block the handshake: `tools/list` answers at once, and calls that need Ghidra wait at most the reply deadline and then answer `STARTUP_PENDING`.
 
-**Streamable HTTP.** Stateless: there is no session id, and state (open programs, jobs) lives in the server, addressed by program and job ids. A short call gets a JSON response; a call that reports progress gets a stream. Over HTTP a client's `notifications/cancelled` does not reach the server (the SDK drops it), so long work is cancelled with the `job` tool. A dropped connection cancels the call it carried.
+**Streamable HTTP.** The MCP transport is stateless. The server associates each client with an application lease using an HTTP cookie or the explicit `lease_id` tool argument. Live results are held in memory and operation receipts in the project’s SQLite journal. A short call gets a JSON response; a call that reports progress gets a stream. Over HTTP a client's `notifications/cancelled` does not reach the server (the SDK drops it), so long work is cancelled with the `job` tool. A dropped connection cancels the call it carried.
 
 Only loopback `Host` and `Origin` values are accepted unless `--host` is a specific address, also when the server listens on `0.0.0.0` in a container. This is what stops a web page from reaching the server through DNS rebinding.
 

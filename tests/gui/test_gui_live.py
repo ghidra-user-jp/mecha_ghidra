@@ -73,6 +73,15 @@ db.write('joined by another thread', joined)
 SETUP = HUMAN + "\nbase = db.entry_points[0].raw.getEntryPoint()\nlisting = program.getListing()\n"
 
 
+class AnalysisClient(Client):
+    """Resume the single analysis whose steps are split across the live GUI tests."""
+
+    async def call_tool(self, name, arguments=None, **kwargs):
+        if name in {"open_program", "execute", "list_programs", "close_program"}:
+            arguments = {**(arguments or {}), "lease_id": "ab" * 16}
+        return await super().call_tool(name, arguments, **kwargs)
+
+
 @pytest.fixture(scope="module")
 def live(prepared, tmp_path_factory):
     """The shared runtime.  A short reply deadline makes calls during start-up answer with the stage."""
@@ -100,7 +109,7 @@ async def wait_until_ready(client: Client, log) -> tuple[dict, list[str]]:
 
 
 async def test_the_server_answers_before_ghidra_is_up_and_names_what_is_pending(live):
-    async with Client(live.url) as client:
+    async with AnalysisClient(live.url) as client:
         assert len((await client.list_tools()).tools) == 6, "tools/list must not wait for the JVM"
         found = structured(await client.call_tool("search", {"query": "db.gui.show"}))
         assert found["detail"]["name"] == "db.gui.show"
@@ -123,7 +132,7 @@ async def test_the_server_answers_before_ghidra_is_up_and_names_what_is_pending(
 
 
 async def test_open_program_opens_a_tab_and_returns_the_card(live):
-    async with Client(live.url) as client:
+    async with AnalysisClient(live.url) as client:
         card = await call(client, "open_program", {"path": PROGRAM})
         assert card["status"] == "ok", card
         assert (card["program"], card["analysis"], card["analyzed"]) == (PROGRAM, "already_analyzed", True)
@@ -146,7 +155,7 @@ async def test_open_program_opens_a_tab_and_returns_the_card(live):
 
 
 async def test_reads_work(live):
-    async with Client(live.url) as client:
+    async with AnalysisClient(live.url) as client:
         name, count, code, analyzed = await value(
             client, "f = db.entry_points[0]\n(f.name, len(db.functions), f.decompile(), db.info.analyzed)"
         )
@@ -162,7 +171,7 @@ on_swing_thread = db.write('where am I', lambda: bool(SwingUtilities.isEventDisp
 (str(f.raw.getName()), [str(name) for name in program.getAllUndoNames()],
  program.getCurrentTransactionInfo() is None, on_swing_thread)
 """
-    async with Client(live.url) as client:
+    async with AnalysisClient(live.url) as client:
         envelope = await run(client, code)
         assert envelope["status"] == "ok", envelope.get("error")
         # Through the raw program, with no save or reload in between; the no-op write left no step.
@@ -183,7 +192,7 @@ undone = db.undo(5)
 (undone, str(program.getUndoName()), listing.getComment(CommentType.EOL, base),
  listing.getComment(CommentType.PRE, base.add(1)), listing.getComment(CommentType.POST, base.add(2)))
 """
-    async with Client(live.url) as client:
+    async with AnalysisClient(live.url) as client:
         undone, top, mecha_a, human, mecha_b = await value(client, code)
         assert len(undone) == 1 and undone[0].startswith("post comment at"), "only the step after the user's"
         assert (top, mecha_a, human, mecha_b) == ("Set Comment", "mecha A", "human H", None)
@@ -203,7 +212,7 @@ def bad():
     raise ValueError('boom')
 db.write('bad', bad)
 """
-    async with Client(live.url) as client:
+    async with AnalysisClient(live.url) as client:
         envelope = await run(client, code)
         assert envelope["status"] == "error" and envelope["error"]["type"] == "ValueError"
         assert "in bad" in envelope["error"]["traceback"], "the traceback shows the model's own frames"
@@ -231,7 +240,7 @@ db.write('bad', bad)
 async def test_imports_and_analysis_are_refused(live, tmp_path):
     outside = tmp_path / "not-in-the-project.bin"
     outside.write_bytes(b"MZ" + os.urandom(64))
-    async with Client(live.url) as client:
+    async with AnalysisClient(live.url) as client:
         refused = await call(client, "open_program", {"path": str(outside)})
         assert refused["status"] == "error" and refused["error"]["type"] == "GUI_UNSUPPORTED"
         assert "File > Import File" in refused["error"]["hints"][0]
@@ -267,7 +276,7 @@ event = ProgramSelectionPluginEvent("test", ProgramSelection(base, base.add(7)),
 run_on_edt(lambda: tool.firePluginEvent(event))
 db.gui.context()["selection"]
 """
-    async with Client(live.url) as client:
+    async with AnalysisClient(live.url) as client:
         context = await value(client, "db.gui.context()")
         assert (context["tool"], context["program"], context["is_session_program"]) == ("CodeBrowser", PROGRAM, True)
         assert context["address"].startswith("0x") and context["modal_dialogs"] == [] and "note" not in context
@@ -297,7 +306,7 @@ db.gui.context()["selection"]
 
 
 async def test_a_program_the_user_opened_is_bound_as_it_is(live):
-    async with Client(live.url) as client:
+    async with AnalysisClient(live.url) as client:
         await value(client, f"human_open({SECOND!r})")
         assert await until(client, f"{SECOND!r} in gui_tabs()"), "the simulated user's open did not happen"
         # The user's tab is the current one now; the AI's program does not follow it.
@@ -329,7 +338,7 @@ async def test_a_program_the_user_opened_is_bound_as_it_is(live):
 
 
 async def test_close_program_leaves_the_tab_open_and_saves_nothing(live):
-    async with Client(live.url) as client:
+    async with AnalysisClient(live.url) as client:
         assert await value(client, "bool(program.isChanged())") is True
         closed = await call(client, "close_program", {"program": PROGRAM})
         assert closed["status"] == "ok" and closed["closed"] == PROGRAM and closed["saved"] is False
@@ -354,7 +363,7 @@ async def test_close_program_leaves_the_tab_open_and_saves_nothing(live):
 
 
 async def test_closing_the_tab_in_ghidra_ends_the_binding_and_the_program_really_closes(live):
-    async with Client(live.url) as client:
+    async with AnalysisClient(live.url) as client:
         await value(client, f"second_raw = gui_program({SECOND!r})\nhuman_close({SECOND!r})")
         assert await until(client, f"{SECOND!r} not in gui_tabs()")
         gone = await run(client, "1", SECOND)
@@ -379,7 +388,7 @@ def spin():
         pass
 db.write('spin', spin)
 """
-    async with Client(live.url) as client:
+    async with AnalysisClient(live.url) as client:
         started = time.monotonic()
         envelope = await run(client, code, timeout_seconds=3)
         assert envelope["status"] == "timeout", envelope
@@ -393,7 +402,7 @@ db.write('spin', spin)
 
 
 async def test_the_analysis_prompt_is_left_to_the_user(live):
-    async with Client(live.url) as client:
+    async with AnalysisClient(live.url) as client:
         card = await call(client, "open_program", {"path": UNANALYZED})
         assert card["status"] == "ok" and card["analysis"] == "not_analyzed" and card["analyzed"] is False
         assert "Auto Analyze" in card["hint"]
@@ -439,7 +448,7 @@ async def test_a_project_another_ghidra_has_open_is_reported_without_a_second_wi
 
 
 async def test_save_is_ghidras_own_save(live):
-    async with Client(live.url) as client:
+    async with AnalysisClient(live.url) as client:
         # A program that cannot be saved in place is an error, not Ghidra's Save As dialog.
         await value(client, "program.getDomainFile().setReadOnly(True)")
         refused = await run(client, "db.save()")
@@ -463,9 +472,12 @@ async def test_stdio_relays_attach_to_the_running_runtime_and_share_it(live):
     async with Client(relay) as first:
         assert len((await first.list_tools()).tools) == 6
         listing = await call(first, "list_programs")
-        assert [entry["program"] for entry in listing["programs"]] == [PROGRAM, SECOND], "the runtime's programs"
+        assert listing["current"] is None
+        assert (await call(first, "open_program", {"path": PROGRAM}))["already_open"]
         assert await value(first, "db.entry_points[0].name") == "mecha_entry", "and the edits made over HTTP"
         async with Client(relay) as second:
+            await call(second, "open_program", {"path": PROGRAM})
+            await call(second, "open_program", {"path": SECOND})
             results: dict[str, object] = {}
 
             async def ask(key: str, client: Client, program: str) -> None:
@@ -475,9 +487,11 @@ async def test_stdio_relays_attach_to_the_running_runtime_and_share_it(live):
                 group.start_soon(ask, "first", first, PROGRAM)
                 group.start_soon(ask, "second", second, SECOND)
             assert results == {"first": "WinHelloCPP.exe", "second": "Second.exe"}
-            # A variable one relay's client set is there for the other: one runtime, one session per program.
+            # The edit is shared, while each relay owns its Python variables.
             await value(first, "shared_between_relays = 41")
-            assert await value(second, "shared_between_relays + 1", PROGRAM) == 42
+            assert await value(second, "'shared_between_relays' in globals()", PROGRAM) is False
+            await call(second, "close_program", {"program": PROGRAM})
+            assert await value(first, "shared_between_relays + 1", PROGRAM) == 42
     after = registry.read()
     assert after.runtime_id == before.runtime_id and after.pid == live.process.pid, "no relay started a runtime"
     assert live.process.poll() is None, "the runtime outlives its clients"
@@ -605,6 +619,7 @@ async def test_a_relay_starts_a_detached_runtime_that_outlives_it(prepared, tmp_
             headers = {"content-type": "application/json", "accept": "application/json, text/event-stream"}
             assert (await http.post(record.endpoint, json=INITIALIZE, headers=headers)).status_code == 401
         async with Client(workdir.relay()) as again:
+            await call(again, "open_program", {"path": PROGRAM})
             listing = await call(again, "list_programs")
             assert [entry["program"] for entry in listing["programs"]] == [SECOND, PROGRAM], "the same runtime"
             assert registry.read().pid == pid

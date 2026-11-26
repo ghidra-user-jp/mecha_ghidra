@@ -106,7 +106,7 @@ A call that runs longer than the reply deadline (45 s by default) answers `statu
 
 ## How `execute` behaves
 
-**Names.** `db` (the API), `program` / `currentProgram` (Ghidra's `Program`), `flat` (`FlatProgramAPI`), `monitor` (the call's `TaskMonitor`), `programs` (the `db` of every open program), `search(query)`, and `_` (the previous result). `from ghidra… import …` works. Variables, imports and functions persist per program.
+**Names.** `db` (the API), `program` / `currentProgram` (Ghidra's `Program`), `flat` (`FlatProgramAPI`), `monitor` (the call's `TaskMonitor`), `programs` (the `db` of every open program), `search(query)`, and `_` (the previous result). `from ghidra… import …` works. Variables, imports and functions persist per client lease and program.
 
 Accessing another program through `programs[name]` reserves it until this snippet finishes. If another call already holds that program, the access raises `BUSY`. Retry once that call finishes. Apply db edits on the execute thread or inside its `db.write` callback. A worker thread can compute values and return them to that thread for editing. A project path with a folder selects that exact program.
 
@@ -119,6 +119,22 @@ Accessing another program through `programs[name]` reserves it until this snippe
 <a id="long-calls"></a>
 
 **Long calls.** `timeout_seconds` (default 120) stops the code; variables stay. A call still running at the reply deadline answers `running` with a `job_id`; `job` waits for the result or cancels the work. While a program is busy, another call for it waits up to the deadline and then answers `busy`. Other programs are unaffected.
+
+### Shared programs and interrupted edits
+
+Opening a program makes it the default for that client. Another client can open the same program to see the same Ghidra edits. Each client keeps its own variables and previous result. Closing releases the caller’s binding. Headless autosave and disposal take place on the last close. An explicit `save=true` can also save a shared headless program on release.
+
+HTTP clients retain the `mecha_lease` cookie. A client without a cookie jar can pass the `lease_id` returned by `open_program` to subsequent program tools. Preserve it to resume the same HTTP analysis after a reconnect. Treat lease and operation IDs as private. Close the programs when done.
+
+For an edit that must be recoverable, generate a UUID before sending `execute` and pass it as `operation_id`. The same option is available on `open_program` and `close_program`. After a lost reply, call `job(job_id=operation_id)`. Repeating the same request with the same ID reuses the original outcome. Reusing the ID with different arguments returns `OPERATION_ID_CONFLICT`.
+
+A job in `running` with `still_running=true` retains its ID until the worker exits. The final timeout or cancellation includes the observed changes. After a restart, the project’s hidden `.<project>.mecha-operations.sqlite3` file provides a receipt with the target, final status when available, and observed edit and save counts. If execution ended before the final acknowledgement, the receipt reports `OPERATION_OUTCOME_UNKNOWN`. Inspect the program before issuing a new edit. Use `job(job_id=operation_id, action="history")` for ordered confirmations of tracked edits and saves, including their short descriptions. Pass `next_offset` back as `offset` for the next 50 events. After a server restart, open the program again with a fresh operation ID before continuing work. The receipt stores metadata only. Direct Ghidra calls can make changes outside the tracked `db` operations.
+
+### Raw images and API lookup
+
+For raw files, supply the language and `loader="BinaryLoader"`. Optional `image_base` and `entry_point` take absolute addresses as integers or `0x` strings. Both are applied before analysis. The entry point must be in the loaded image. Different layouts of the same input produce separate project programs.
+
+For a Java method, use the search hit’s fully qualified `id` to retrieve that exact declaration. A query such as `Program.startTransaction` also looks up inherited methods and reports `declared_by`. String queries match the full defined value. Type details include `member_count` and all members locally. If the response exceeds the output budget, slice the result kept in `_`, for example `_.members[400:450]` after returning a type model.
 
 ## Writing
 

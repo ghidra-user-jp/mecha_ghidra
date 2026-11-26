@@ -14,16 +14,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import hmac
 import logging
 import signal
 import socket
 import threading
+import uuid
 from typing import Any, Callable
 
 from mcp.server.transport_security import TransportSecuritySettings
+from starlette.requests import Request
 
 logger = logging.getLogger(__name__)
+http_lease: contextvars.ContextVar[str | None] = contextvars.ContextVar("mecha_http_lease", default=None)
 
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 _WILDCARD_HOSTS = ("0.0.0.0", "::")  # noqa: S104 - compared, not bound
@@ -93,7 +97,28 @@ def build_http_app(server: Any, *, host: str, path: str, token: str | None) -> A
         transport_security=transport_security(host),
         host=host,
     )
-    return BearerToken(app, token) if token else app
+
+    async def with_lease(scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await app(scope, receive, send)
+            return
+        cookie = Request(scope).cookies.get("mecha_lease", "")
+        valid = len(cookie) == 32 and all(c in "0123456789abcdef" for c in cookie)
+        lease = cookie if valid else uuid.uuid4().hex
+        marker = http_lease.set(lease)
+
+        async def send_with_cookie(message: Any) -> None:
+            if not valid and message["type"] == "http.response.start":
+                value = f"mecha_lease={lease}; Path={normalize_http_path(path)}; HttpOnly; SameSite=Strict"
+                message = {**message, "headers": [*message.get("headers", ()), (b"set-cookie", value.encode())]}
+            await send(message)
+
+        try:
+            await app(scope, receive, send_with_cookie)
+        finally:
+            http_lease.reset(marker)
+
+    return BearerToken(with_lease, token) if token else with_lease
 
 
 @contextlib.contextmanager

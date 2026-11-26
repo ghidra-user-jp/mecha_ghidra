@@ -158,6 +158,12 @@ class DataType(Model):
     members: list[dict[str, Any]] | None = None
     raw: Any = field(default=None, repr=False, compare=False)
 
+    def to_wire(self) -> dict[str, Any]:
+        wire = super().to_wire()
+        if self.members is not None:
+            return {"member_count": len(self.members), **wire, "members": self.members}
+        return wire
+
 
 @dataclass(frozen=True)
 class Data(Model):
