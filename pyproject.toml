@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mecha_ghidra"
-version = "2.0.0a1"
+version = "2.0.0"
 description = "Code Mode MCP server for Ghidra built on PyGhidra (PyGhidra ベースの Ghidra 用 Code Mode MCP サーバー)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -12,7 +12,7 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 keywords = ["ghidra", "mcp", "reverse-engineering", "pyghidra", "model-context-protocol", "code-mode"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "Intended Audience :: Information Technology",
     "Operating System :: OS Independent",
