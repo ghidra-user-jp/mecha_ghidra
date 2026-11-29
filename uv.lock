@@ -411,7 +411,7 @@ wheels = [
 
 [[package]]
 name = "mecha-ghidra"
-version = "2.0.0a1"
+version = "2.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
