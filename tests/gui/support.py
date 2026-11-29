@@ -22,6 +22,7 @@ import anyio
 from mcp.client.stdio import StdioServerParameters
 
 from mecha_ghidra.gui.registry import ProjectRegistry
+from mecha_ghidra.gui.relay import _runtime_python
 
 ROOT = Path(__file__).resolve().parents[2]
 # A slow machine (an emulated Windows VM needs minutes to bring the GUI up) stretches the waits.
@@ -231,12 +232,18 @@ class Runtime:
         self.url = f"http://127.0.0.1:{self.port}/mcp"
         self.log_path = workdir.root / "runtime.log"
         self._log = self.log_path.open("w")
+        # Popen must track the interpreter hosting Ghidra, including in a Windows venv.
+        python, python_env = _runtime_python()
         command = [
-            sys.executable, "-m", "mecha_ghidra", "--backend", "gui", "--transport", "http",
+            python, "-m", "mecha_ghidra", "--backend", "gui", "--transport", "http",
             "--port", str(self.port), "--project-location", str(workdir.gpr), *extra,
         ]  # fmt: skip
         self.process = subprocess.Popen(
-            command, cwd=ROOT, env=workdir.environment(), stdout=self._log, stderr=subprocess.STDOUT
+            command,
+            cwd=ROOT,
+            env={**(python_env or {}), **workdir.environment()},
+            stdout=self._log,
+            stderr=subprocess.STDOUT,
         )
         deadline = time.monotonic() + 60 * TIME_SCALE
         while True:  # the listener opens before the JVM starts

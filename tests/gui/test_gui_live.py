@@ -12,6 +12,7 @@ the last one ends the runtime.
 
 from __future__ import annotations
 
+import errno
 import os
 import signal
 import socket
@@ -584,7 +585,8 @@ async def test_a_busy_port_ends_the_runtime_before_ghidra_starts(prepared, tmp_p
                 if process.poll() is None:
                     stop_process(process.pid, popen=process)
     assert code == 1, log_path.read_text()
-    assert "address already in use" in log_path.read_text().lower()
+    address_in_use = getattr(errno, "WSAEADDRINUSE", errno.EADDRINUSE)
+    assert f"[errno {address_in_use}]" in log_path.read_text().lower()
     assert "Opening project" not in log_path.read_text(), "GhidraRun must not have started"
     registry = workdir.registry()
     assert not registry.runtime_alive() and registry.read().state == "failed"
