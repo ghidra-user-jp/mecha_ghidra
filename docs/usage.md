@@ -76,6 +76,30 @@ env = { GHIDRA_INSTALL_DIR = "/absolute/path/to/ghidra_12.2_PUBLIC", JAVA_HOME =
 claude mcp add --transport http mecha_ghidra http://127.0.0.1:8081/mcp
 ```
 
+**OpenCode v2 (HTTP)**. Start Mecha Ghidra on port 8081, then add this configuration to `opencode.jsonc` in your OpenCode project.
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "mecha_ghidra": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8081/mcp",
+        "oauth": false,
+        "timeout": {
+          "startup": 120000,
+          "catalog": 120000,
+          "execution": 120000
+        }
+      }
+    }
+  }
+}
+```
+
+Run `opencode mcp list` from the project to check the connection. The example allows 120 seconds each for startup, catalog requests and tool execution. [OpenCode MCP configuration](https://opencode.ai/docs/mcp-servers/#timeouts)
+
 Clients pass a minimal environment to a stdio server, so set `GHIDRA_INSTALL_DIR` (and `JAVA_HOME` if the JDK is not the system default) in the client's configuration.
 
 A call that runs longer than the reply deadline (45 s by default) answers `status: "running"` with a `job_id` instead of running into the client's tool timeout; see [Long calls](#long-calls).

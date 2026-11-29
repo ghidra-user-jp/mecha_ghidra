@@ -76,6 +76,7 @@ def test_stdio_is_a_relay_and_http_is_the_runtime(gpr, routed):
 
 
 def test_the_detached_entry_is_the_runtime_with_the_relays_arguments(gpr, routed, monkeypatch):
+    monkeypatch.setattr(relay_module, "kept_by_a_client_job", lambda: False)
     monkeypatch.setattr(cli, "configure_logging", lambda level: None)
     argv = runtime_module.runtime_arguments(Settings(backend="gui", project_location=gpr, max_output_chars=5000), gpr)
     assert runtime_module.main(argv) == 0
@@ -83,6 +84,13 @@ def test_the_detached_entry_is_the_runtime_with_the_relays_arguments(gpr, routed
     assert (role, detached) == ("runtime", True)
     assert settings.gui and settings.transport == "http" and settings.max_output_chars == 5000
     assert settings.project_location == gpr
+
+
+def test_detached_runtime_exits_when_the_client_job_would_end_it(monkeypatch):
+    monkeypatch.setattr(relay_module, "kept_by_a_client_job", lambda: True)
+    with pytest.raises(SystemExit) as stopped:
+        runtime_module._exit_if_kept_by_a_client_job()
+    assert stopped.value.code == relay_module.EXIT_KEPT_BY_CLIENT_JOB
 
 
 def test_the_gui_backend_never_creates_a_project(tmp_path, routed, capsys):
