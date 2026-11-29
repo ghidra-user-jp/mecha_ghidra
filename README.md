@@ -4,7 +4,7 @@ A Code Mode MCP server for Ghidra. Instead of one tool per operation, it gives a
 
 [English](README.md) | [日本語](README.ja.md) · [Getting started](docs/usage.md) · [Configuration](docs/configuration.md) · [Migrating from v1](docs/migration-v2.md) · [Releases](https://github.com/ghidra-user-jp/mecha_ghidra/releases)
 
-> **Status:** 2.0.0a1, a rewrite. The tools and options of v1 are gone; see [Migrating from v1](docs/migration-v2.md).
+<img src="https://github.com/user-attachments/assets/0adbf0e3-4ad9-4a7b-87a6-62a2f9921bb7" alt="Mecha Ghidra" width="480" />
 
 ## Why Code Mode
 
@@ -17,6 +17,12 @@ v2 removes those causes:
 - **The API is in the tool description.** A generated summary of `db` (about 1,500 tokens) is part of `execute`, so the model does not have to guess names or search first.
 - **Errors say how to fix them.** A wrong attribute gets "Did you mean: .address?"; a write outside a transaction is pointed at `db.write`.
 - **Results always serialize and are bounded.** Large results are cut along their structure; the full value stays in `_` for the next call.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture.dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture.svg">
+  <img src="docs/assets/architecture.svg" alt="In headless mode, an MCP client uses Mecha Ghidra to analyze a local Ghidra project. BSim provides function matching, and Ghidra Server supports shared projects.">
+</picture>
 
 ## The tools
 

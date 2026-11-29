@@ -4,7 +4,7 @@ Code Mode方式のGhidra MCPサーバーです。操作ごとのツールを並�
 
 [English](README.md) | [日本語](README.ja.md) · [はじめに](docs/usage.ja.md) · [設定](docs/configuration.ja.md) · [v1からの移行](docs/migration-v2.ja.md) · [リリース](https://github.com/ghidra-user-jp/mecha_ghidra/releases)
 
-> **状態：** 2.0.0a1。全面的に作り直した版です。v1のツールと起動オプションは廃止しました。[v1からの移行](docs/migration-v2.ja.md)を参照してください。
+<img src="https://github.com/user-attachments/assets/0adbf0e3-4ad9-4a7b-87a6-62a2f9921bb7" alt="Mecha Ghidra" width="960" />
 
 ## なぜCode Modeか
 
@@ -17,6 +17,12 @@ v2はこれらの原因を取り除きます。
 - **APIはツール説明に載っている。** `db` の要約（約1,500トークン）を自動生成して `execute` に埋め込むので、モデルは名前を推測したり先に検索したりせずに書けます。
 - **エラーに直し方が付く。** 属性名を誤ると「Did you mean: .address?」が返り、トランザクション外の書き込みには `db.write` を案内します。
 - **結果は必ずJSONになり、大きさに上限がある。** 大きな結果は構造を保って切り、全体は次の呼び出しで使える `_` に残します。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture.dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture.svg">
+  <img src="docs/assets/architecture.svg" alt="ヘッドレス構成では、MCPクライアントがMecha Ghidraを介してローカルのGhidraプロジェクトを解析します。BSimで類似関数を検索し、Ghidra Serverでプロジェクトを共有できます。">
+</picture>
 
 ## ツール
 
