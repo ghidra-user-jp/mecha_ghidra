@@ -4,15 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mecha_ghidra"
-version = "1.1.0"
-description = "Headless Ghidra MCP server built on PyGhidra (PyGhidra ベースの Ghidra MCP サーバー)"
+version = "2.0.0a1"
+description = "Code Mode MCP server for Ghidra built on PyGhidra (PyGhidra ベースの Ghidra 用 Code Mode MCP サーバー)"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-keywords = ["ghidra", "mcp", "reverse-engineering", "pyghidra", "model-context-protocol"]
+keywords = ["ghidra", "mcp", "reverse-engineering", "pyghidra", "model-context-protocol", "code-mode"]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
+    "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "Intended Audience :: Information Technology",
     "Operating System :: OS Independent",
@@ -31,9 +31,7 @@ dependencies = [
     # The MCP SDK's own HTTP client; the Ghidra GUI backend's relays forward with it.
     "httpx2>=2.5.0,<3",
     "pyghidra>=3.2.0",
-    "fasteners>=0.19",
     "pydantic>=2.11,<3",
-    "regex>=2024.4.16",
     "jsonschema>=4.20,<5",
     "uvicorn>=0.31,<1",
 ]
@@ -45,7 +43,7 @@ Documentation = "https://github.com/ghidra-user-jp/mecha_ghidra/blob/main/docs/u
 Issues = "https://github.com/ghidra-user-jp/mecha_ghidra/issues"
 
 [project.scripts]
-mecha_ghidra = "ghidra_mcp.cli:main"
+mecha_ghidra = "mecha_ghidra.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -56,13 +54,10 @@ managed = true
 [project.optional-dependencies]
 test = [
     "pytest>=8",
-    "pytest-mock>=3",
 ]
 dev = [
     "pytest>=8",
-    "pytest-mock>=3",
     "ruff>=0.14",
-    "packaging>=24",
 ]
 
 [tool.ruff]
@@ -79,22 +74,28 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "PL", "S", "BLE", "TRY", 
 ignore = [
     "E501",    # line length is handled by the formatter
     "PLR0913", "PLR0912", "PLR0915", "PLR0911", "PLR2004", "PLR0914", "PLR0917", "PLR6301", "PLR1702",
-    "PLC0415", # late imports are used deliberately for optional JVM/adapter dependencies
+    "PLC0415", # late imports keep the JVM out of modules that must load without it
+    "PLW0603", # module-level singletons (stream router, JVM holder) are deliberate
     "S101",    # asserts are fine in tests and internal invariants
+    "S102",    # exec is the product: `execute` runs model-written code
+    "S307",    # same for eval of the trailing expression
     "TRY003", "TRY004", "TRY300", "TRY301", "TRY400",
     "SIM102", "SIM108", "SIM113", "SIM117",
+    "SIM105",  # try/except/pass around JVM clean-up reads better than nested suppress() blocks
     "RUF012", "RUF005", "RUF022",
     "B904", "B905", "B008",
     "UP007", "UP045", "UP035", "UP006", "UP037", "UP031", "UP010", "UP004", "UP028",
     "S110", "S112",
-    "BLE001",  # broad excepts guard JVM boundaries; reviewed case by case
+    "BLE001",  # broad excepts guard the JVM and user-code boundaries; reviewed case by case
 ]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S", "PL", "B", "SIM", "TRY", "E731", "RUF", "T20"]
+# Recipes are example snippets shown to the model; they end in a bare expression on purpose.
+"src/mecha_ghidra/docs/recipes/*" = ["B018", "F821", "E402", "T20"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["ghidra_mcp", "ghidra_headless"]
+known-first-party = ["mecha_ghidra"]
 
 [tool.pytest.ini_options]
 addopts = "-ra"

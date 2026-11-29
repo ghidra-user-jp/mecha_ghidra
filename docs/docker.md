@@ -1,93 +1,42 @@
-[English](docker.md) | [日本語](docker.ja.md) · [Documentation](usage.md) · [README](../README.md)
+[English](docker.md) | [日本語](docker.ja.md) · [README](../README.md)
 
 # Docker
 
-Run Mecha Ghidra with Ghidra and Java included in the image. Install Docker with Compose support, clone this repository, and run the following commands from its root.
+The image contains Ghidra 12.2, JDK 25 and the server, and serves MCP over HTTP on port 8081.
 
-## Build and start
-
-For an existing installation using the `ghidra-mcp` service, follow the [upgrade steps](troubleshooting.md#upgrading-older-configurations) before updating the configuration.
+## Build and run
 
 ```bash
-mkdir -p samples exports
-./build_docker_image.sh
-docker compose up -d
-docker compose ps
-docker compose logs --tail=100 mecha_ghidra
+./build_docker_image.sh                       # linux/amd64, tag mecha_ghidra:local
+DOCKER_PLATFORM=linux/arm64 docker compose up --build    # Apple Silicon and other ARM64 hosts
+docker compose up --build                     # linux/amd64
 ```
 
-Connect your [MCP client](clients.md) to `http://127.0.0.1:8081/mcp`. The service starts with target `default` and project metadata only. On a fresh volume, complete the next section before using analysis tools.
+`build_docker_image.sh --platform linux/arm64 --tag NAME` builds one image. The Ghidra archive and, for ARM64, the native decompiler overlay are downloaded during the build and checked against the hashes pinned in [ghidra_release.env](../scripts/ghidra_release.env).
 
-`docker compose build` is also supported. The default platform is `linux/amd64`. The image runs as UID/GID `10001:10001`; the port is published on host loopback. Its health check tests TCP connectivity, not whether a program is loaded or a decompilation succeeds. The image sets `JAVA_HOME_OVERRIDE` to its JDK (`/opt/java`), so a start does not spend time on PyGhidra's JDK search, which starts two JVMs: about 0.08 seconds natively and 0.6–0.7 seconds under amd64 emulation.
+`docker-compose.yml` publishes the endpoint on `127.0.0.1:8081` only and mounts:
 
-## First import
-
-Place the analysis file at `./samples/sample.bin` on the host. These are MCP tool names and JSON arguments:
-
-1. `create_project` — run once on a fresh volume:
-
-   ```json
-   {"project_location":"/data/projects","project_name":"default"}
-   ```
-
-2. `import_program`:
-
-   ```json
-   {"target":"default","binary_path":"/samples/sample.bin"}
-   ```
-
-3. `get_operation` — while the returned job's `state` is `queued` or `running`, call it with the job's `operation_id`; each call waits up to 20 seconds. A failed job reports `operation_error.details.output_state`; see [usage](usage.md) for what to do next. Job records are lost when the container restarts, and `docker compose stop` cancels a running analysis and rolls the program back.
-
-   ```json
-   {"operation_id":"<returned-operation-id>"}
-   ```
-
-4. `load_project_program` — copy the successful job's `result.program` into `domain_path`:
-
-   ```json
-   {"target":"default","domain_path":"/sample.bin"}
-   ```
-
-Now call `list_functions` or `decompile_function`. Subsequent starts can load the existing program without recreating or reimporting it.
-
-## Storage and paths
-
-| Host storage | Container path | Purpose |
-| --- | --- | --- |
-| `./samples` | `/samples` | Read-only input files |
-| Compose volume `ghidra-projects` | `/data/projects` | Persistent Ghidra projects |
-| `./exports` | `/data/exports` | Exported `.gzf` files or raw bytes |
-
-The default project is `/data/projects/default.gpr` with sibling `default.rep`. Compose may prefix the volume name with its project name. Import copies the input into the Ghidra project, so the source needs only read access.
-
-The container sets all three [allowed-root options](configuration.md#file-access) to these paths. Pass `/samples/sample.bin`, not the host path, to `import_program`. Exports must go under `/data/exports`. On Linux, ensure the export bind mount is writable by UID 10001; Docker Desktop's permissions may differ.
-
-To stop the service while retaining the project volume:
-
-```bash
-docker compose down
-```
-
-The `-v` option also removes named volumes and their project data. Back up both `.gpr` and `.rep` before replacing storage.
-
-## ARM64 and custom Ghidra builds
-
-On Linux ARM64 or Apple Silicon, use the same platform for both build and startup:
-
-```bash
-DOCKER_PLATFORM=linux/arm64 ./build_docker_image.sh
-DOCKER_PLATFORM=linux/arm64 docker compose up -d
-```
-
-The default ARM64 build applies this repository's native decompiler overlay to the pinned upstream Ghidra ZIP. It fails during the build if the required executables are missing.
-
-| Override | Required pair |
+| Mount | Purpose |
 | --- | --- |
-| Ghidra distribution | `GHIDRA_DIST_URL` and `GHIDRA_DIST_SHA256` |
-| Native decompiler overlay | `GHIDRA_DECOMPILER_NATIVES_URL` and `GHIDRA_DECOMPILER_NATIVES_SHA256` |
+| `./samples` → `/samples` (read-only) | Files `open_program` may import |
+| `./exports` → `/data/exports` | A writable place for files that executed code writes |
+| volume `ghidra-projects` → `/data/projects` | The Ghidra project, kept between runs |
 
-Pass these environment variables to the build command. When overriding the Ghidra distribution on ARM64, supply an overlay matching that version or a distribution that already contains the native files. Do not reuse an overlay from another Ghidra version. See [artifact selection](usage.md#native-decompiler-artifacts) and [native builds](development.md#native-builds).
+Connect a client to `http://127.0.0.1:8081/mcp` ([examples](usage.md#clients)) and open a sample with `open_program {"path": "/samples/<file>"}`.
 
-## Shared repositories and BSim
+## Default command
 
-These categories are not enabled by the default image command. To use them, extend the Compose service's `command` with the flags in [shared projects](shared-projects.md) or [BSim](bsim.md), retaining the project, transport, and allowed-root flags from the [Dockerfile](../Dockerfile). Pass backend passwords through the service environment. A backend running on the host is not at the container's `localhost`; configure a hostname reachable from the container.
+```text
+mecha_ghidra --project-location /data/projects --project-name default --import-root /samples
+             --transport http --host 0.0.0.0 --port 8081 --path /mcp
+```
+
+To add options, override the command in Compose with the full list. For a shared project or BSim add `--ghidra-server-user NAME --ghidra-server-password-env GHIDRA_SERVER_PASSWORD` or `--bsim-url URL --bsim-password-env BSIM_PASSWORD`; Compose passes those two variables through.
+
+## Stopping
+
+`docker compose stop` sends SIGTERM: the server cancels running jobs (a cancelled analysis is rolled back), saves and closes the open programs and exits with status 143. The stop grace period is 120 s so a large program can be saved.
+
+## Security
+
+The container is the security boundary for `execute`: a non-root user (uid 10001), the mounted directories, and a port published on loopback. Do not publish the port more widely without TLS and `--auth-token-env`. The server listens on `0.0.0.0` inside the container but still accepts only loopback `Host` and `Origin` headers.

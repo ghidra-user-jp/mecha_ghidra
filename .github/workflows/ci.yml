@@ -57,7 +57,8 @@ jobs:
   docker-image:
     # Build the image the way docs/docker.md does, then run its default command
     # end to end: import, analysis and decompilation of Ghidra's own exercise
-    # PE, and the cleanup on each shutdown signal (tests/test_docker_image.py).
+    # PE through the six tools, and the cleanup on each shutdown signal
+    # (tests/docker/test_docker_image.py).
     name: Docker image (linux/amd64)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -82,17 +83,12 @@ jobs:
       - name: Test the image
         env:
           MECHA_GHIDRA_DOCKER_IMAGE: mecha_ghidra:ci
-        run: uv run pytest -q tests/test_docker_image.py
+        run: uv run pytest -q tests/docker/test_docker_image.py
 
   gui-acceptance-windows:
-    # The Ghidra GUI backend end to end on a Windows desktop: one GUI session
-    # shared with the tests as the human (tests/test_gui_integration.py), and
-    # the relays with the detached runtimes they start
-    # (tests/test_gui_relay_integration.py), with what only Windows has (G50):
-    # the job objects a client may start its server in, the console's Ctrl+C
-    # and Ctrl+Break, and a client that ends the relay's process tree.
-    # The runner's own job object decides whether a detached runtime can
-    # outlive its client here, so it is recorded before the tests run.
+    # The Ghidra GUI backend end to end on a Windows desktop (tests/gui): a real
+    # Ghidra GUI runtime driven over MCP, with edits made as the human, and the
+    # stdio relays that attach to it.
     name: Ghidra GUI acceptance (Windows)
     runs-on: windows-2025
     timeout-minutes: 60
@@ -133,22 +129,15 @@ jobs:
           rm ghidra.zip
           echo "GHIDRA_INSTALL_DIR=$(cygpath -w "${PWD}/${MECHA_GHIDRA_GHIDRA_DIST_ROOT}")" >> "${GITHUB_ENV}"
 
-      - name: Record the runner's job object and desktop
-        continue-on-error: true
-        run: uv run python tests/windows/runner_environment.py
-
       - name: Run the GUI unit tests
-        run: >-
-          uv run pytest -q -p no:cacheprovider
-          tests/test_gui_windows.py tests/test_gui_backend_units.py tests/test_gui_backend_exposure.py
-          tests/test_gui_registry.py tests/test_gui_relay.py tests/test_gui_write_boundary.py
+        run: uv run pytest -q -p no:cacheprovider tests/unit -k gui
 
       - name: Run the GUI acceptance tests
         env:
           GHIDRA_GUI_VALIDATION: "1"
         run: >-
           uv run pytest -q -rfE -p no:cacheprovider --basetemp "${RUNNER_TEMP}/gui-it"
-          tests/test_gui_integration.py tests/test_gui_relay_integration.py
+          tests/gui
 
       - name: Keep the test logs of a failed run
         if: failure()
@@ -219,7 +208,7 @@ jobs:
           Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp > "${RUNNER_TEMP}/xvfb.log" 2>&1 &
           for _ in $(seq 100); do [ -S /tmp/.X11-unix/X99 ] && break; sleep 0.1; done
           uv run pytest -q -rfE -p no:cacheprovider --basetemp "${RUNNER_TEMP}/gui-it" \
-            tests/test_gui_integration.py tests/test_gui_relay_integration.py
+            tests/gui
 
       - name: Keep the test logs of a failed run
         if: failure()
@@ -233,6 +222,78 @@ jobs:
             ${{ runner.temp }}/gui-it/**/*.log
             ${{ runner.temp }}/gui-it/**/results.jsonl
             ${{ runner.temp }}/xvfb.log
+
+  ghidra-runtime:
+    # The headless backend against a real Ghidra: the db API, the write model,
+    # every recipe, and the server end to end over stdio and HTTP (tests/runtime).
+    name: Ghidra runtime (Ubuntu)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up Java
+        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Install uv
+        run: python -m pip install --disable-pip-version-check uv==0.11.2
+
+      - name: Install dev dependencies
+        run: uv sync --frozen --extra dev
+
+      - name: Install Ghidra
+        run: |
+          set -a; . scripts/ghidra_release.env; set +a
+          cd "${RUNNER_TEMP}"
+          curl -fsSL --retry 3 -o ghidra.zip "${MECHA_GHIDRA_GHIDRA_DIST_URL}"
+          echo "${MECHA_GHIDRA_GHIDRA_DIST_SHA256}  ghidra.zip" | sha256sum -c -
+          unzip -q ghidra.zip  # keeps the decompiler's execute bit
+          rm ghidra.zip
+          echo "GHIDRA_INSTALL_DIR=${RUNNER_TEMP}/${MECHA_GHIDRA_GHIDRA_DIST_ROOT}" >> "${GITHUB_ENV}"
+
+      - name: Check the installation
+        run: uv run mecha_ghidra doctor
+
+      - name: Run the real-Ghidra tests
+        env:
+          GHIDRA_RUNTIME_VALIDATION: "1"
+        run: uv run pytest -q -rfE -p no:cacheprovider tests/runtime
+
+  conformance:
+    # The official MCP conformance suite against the real server class
+    # (tests/conformance).  Scenarios for features this server deliberately does
+    # not implement are listed as expected failures; any other failure fails the job.
+    name: MCP conformance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        run: python -m pip install --disable-pip-version-check uv==0.11.2
+
+      - name: Install dev dependencies
+        run: uv sync --frozen --extra dev
+
+      - name: Run the conformance suite
+        env:
+          MCP_CONFORMANCE_VALIDATION: "1"
+        run: uv run pytest -q -rfE -p no:cacheprovider tests/conformance
 
   latest-mcp-sdk:
     # Early warning for the next mcp release: resolve the newest compatible SDK
