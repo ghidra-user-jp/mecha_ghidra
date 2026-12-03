@@ -417,6 +417,69 @@ async def test_clients_have_independent_targets_namespaces_and_close(app, mode):
         assert (await execute(b, "other.write('stale binding', lambda: None)"))["error"]["type"] == "PROGRAM_NOT_OPEN"
 
 
+async def test_closing_a_program_another_client_holds_saves_it_and_keeps_it_open(app, mode):
+    """The other holder may be a client that left without closing: the changes must not wait for its close."""
+    async with Client(app.server, mode=mode) as a, Client(app.server, mode=mode) as b:
+        await opened(a)
+        await opened(b)
+        await a.call_tool("execute", {"code": "program.changed = True"})
+        program = app.backend.files["/sample.exe"]
+        saves = program.saved
+        released = structured(await a.call_tool("close_program", {}))
+        assert released["released"] and released["saved"] is True and "note" not in released
+        assert program.saved == saves + 1 and not program.changed and not program.closed
+        assert structured(await b.call_tool("execute", {"code": "1"}))["result"] == 1
+        await b.call_tool("execute", {"code": "program.changed = True"})
+        kept = structured(await b.call_tool("close_program", {"save": False}))
+        assert kept["saved"] is False and program.closed, "the last holder's close closes it, saving only if asked"
+
+
+async def test_a_release_does_not_wait_for_the_other_clients_call_in_order_to_save(app, mode):
+    import threading
+
+    async with Client(app.server, mode=mode) as a, Client(app.server, mode=mode) as b:
+        await opened(a)
+        await opened(b)
+        await a.call_tool("execute", {"code": "program.changed = True"})
+        program = app.backend.files["/sample.exe"]
+        program.entered, program.resume = threading.Event(), threading.Event()
+        async with anyio.create_task_group() as group:
+            group.start_soon(b.call_tool, "execute", {"code": "program.entered.set()\nprogram.resume.wait(8)"})
+            try:
+                assert await anyio.to_thread.run_sync(program.entered.wait, 3)
+                released = structured(await a.call_tool("close_program", {}))
+            finally:
+                program.resume.set()
+        assert released["released"] and released["saved"] is False
+        assert "not saved" in released["note"] and program.changed, "said, so the model can save explicitly"
+
+
+async def test_close_program_answers_within_the_reply_deadline_while_an_open_holds_the_workspace(mode):
+    """An import, or a GUI open that waits for the user at a dialog, must not hold a close without an answer."""
+
+    class SlowOpen(FakeBackend):
+        def open_program(self, spec, monitor, phase):
+            if "slow" in spec.path:
+                time.sleep(1.5)
+            return super().open_program(spec, monitor, phase)
+
+    server = make_app(SlowOpen(), reply_deadline=0.3)
+    try:
+        async with Client(server.server, mode=mode) as client:
+            await opened(client, "/bin/quick.exe")
+            assert structured(await client.call_tool("open_program", {"path": "/bin/slow.exe"}))["status"] == "running"
+            started = time.monotonic()
+            closing = structured(await client.call_tool("close_program", {"program": "/quick.exe"}))
+            assert time.monotonic() - started < 1.0 and closing["status"] == "running", closing
+            assert closing["kind"] == "close_program" and closing["job_id"] == closing["operation_id"]
+            deadline = time.monotonic() + 10
+            while closing["status"] == "running" and time.monotonic() < deadline:
+                closing = structured(await client.call_tool("job", {"job_id": closing["job_id"], "wait_seconds": 1}))
+            assert closing["status"] == "ok" and closing["closed"] == "/quick.exe", closing
+    finally:
+        server.shutdown()
+
+
 async def test_job_reports_worker_exit_and_commits_after_initial_timeout(monkeypatch):
     import mecha_ghidra.runtime.session as sessions
 

@@ -199,8 +199,10 @@ def run_snippet(session: ProgramSession, code: str, *, timeout: float, max_outpu
     state = session.end_execution()
     if isinstance(failure, ExecutionInterrupted) or interrupted is not None:
         # A Java call woken by the interrupt raises its own exception (InterruptedException, a
-        # cancelled-task error...); the cause is still our timeout or cancel.
-        reason = failure.reason if isinstance(failure, ExecutionInterrupted) else interrupted
+        # cancelled-task error...); the cause is still our timeout or cancel.  The session's reason
+        # comes first: an interrupt raised elsewhere (the GUI's write section asks the monitor, which
+        # only knows that it was cancelled) may name the wrong one.
+        reason = interrupted or (failure.reason if isinstance(failure, ExecutionInterrupted) else "cancelled")
         envelope["status"] = reason if reason in ("timeout", "cancelled") else "cancelled"
         envelope["error"] = {
             "type": "TIMEOUT" if envelope["status"] == "timeout" else "CANCELLED",

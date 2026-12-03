@@ -11,6 +11,7 @@ import pytest
 from mcp import Client
 
 from mecha_ghidra.config import Settings
+from mecha_ghidra.runtime.backend import OpenSpec
 from mecha_ghidra.runtime.startup import StartupGate
 from mecha_ghidra.server import app as app_module
 from mecha_ghidra.server.app import MechaServer
@@ -18,6 +19,7 @@ from mecha_ghidra.server.transports import serve_http
 from tests.fakes import FakeBackend
 
 pytestmark = pytest.mark.anyio
+SERVERS: dict[str, MechaServer] = {}  # the app behind each ``http_server`` URL, for tests that prepare its state
 INITIALIZE = {
     "jsonrpc": "2.0",
     "id": 1,
@@ -56,6 +58,7 @@ def http_server(request):
             "token": token,
             "log_level": "warning",
             "on_serving": stop.append,
+            "on_release": server.release_lease,
         },  # fmt: skip
         daemon=True,
     )
@@ -67,7 +70,10 @@ def http_server(request):
             break
         except OSError:
             time.sleep(0.05)
-    yield f"http://127.0.0.1:{port}/mcp"
+    url = f"http://127.0.0.1:{port}/mcp"
+    SERVERS[url] = server
+    yield url
+    del SERVERS[url]
     stop[0]()
     thread.join(10)
     server.shutdown()
@@ -121,3 +127,76 @@ async def test_bearer_token_is_required_when_configured(http_server):
         assert (await http.post(http_server, json=INITIALIZE, headers=wrong)).status_code == 401
         right = {**HEADERS, "authorization": "Bearer s3cret-token"}
         assert (await http.post(http_server, json=INITIALIZE, headers=right)).status_code == 200
+
+
+def tool_call(name: str, arguments: dict, request_id: int = 2) -> dict:
+    return {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    }
+
+
+async def call_without_cookies(url: str, name: str, arguments: dict) -> dict:
+    """One tool call from a client that keeps no cookies, as Claude Code and Codex do over HTTP."""
+    async with httpx2.AsyncClient() as http:
+        reply = await http.post(url, json=tool_call(name, arguments), headers=HEADERS)
+    assert reply.status_code == 200, reply.text
+    body = reply.text
+    if reply.headers["content-type"].startswith("text/event-stream"):
+        body = [line[5:] for line in body.splitlines() if line.startswith("data:")][-1]
+    return httpx2.Response(200, text=body).json()["result"]["structuredContent"]
+
+
+async def test_a_client_without_cookies_is_told_to_pass_its_lease(http_server):
+    opened = await call_without_cookies(http_server, "open_program", {"path": "/bin/sample.exe"})
+    assert opened["status"] == "ok" and "lease_id" in opened["lease_note"], "say so when the lease is handed out"
+    lost = await call_without_cookies(http_server, "execute", {"code": "1"})
+    assert lost["error"]["type"] == "PROGRAM_NOT_OPEN"
+    assert "lease_id" in lost["error"]["hints"][0], "the way out is the lease, not another open_program"
+    listed = await call_without_cookies(http_server, "list_programs", {})
+    assert listed["programs"] == [] and "lease_id" in listed["lease_note"]
+    closing = await call_without_cookies(http_server, "close_program", {})
+    assert closing["error"]["type"] == "PROGRAM_NOT_OPEN" and "lease_id" in closing["error"]["hints"][0]
+    lease = {"lease_id": opened["lease_id"]}
+    found = await call_without_cookies(http_server, "execute", {"code": "6 * 7", **lease})
+    assert found["result"] == 42
+    assert "lease_note" not in await call_without_cookies(http_server, "list_programs", lease)
+    assert "lease_note" not in await call_without_cookies(http_server, "open_program", {"path": "/sample.exe", **lease})
+
+
+async def test_a_program_the_server_opened_itself_still_needs_the_lease_for_variables(http_server):
+    """With --open no open_program is needed, so nothing else would hand such a client its lease."""
+    assert SERVERS[http_server].workspace.start_open(OpenSpec(path="/bin/sample.exe")).done.wait(10)
+    first = await call_without_cookies(http_server, "execute", {"code": "x = 41"})
+    assert first["status"] == "ok" and "lease_id" in first["lease_note"]
+    assert (await call_without_cookies(http_server, "execute", {"code": "x + 1"}))["error"]["type"] == "NameError"
+    lease = {"lease_id": first["lease_id"]}
+    kept = await call_without_cookies(http_server, "execute", {"code": "x + 1", **lease})
+    assert kept["result"] == 42 and "lease_note" not in kept
+
+
+async def test_a_client_that_keeps_the_cookie_needs_no_note(http_server):
+    async with Client(http_server) as client:
+        opened = await client.call_tool("open_program", {"path": "/bin/sample.exe"})
+        assert "lease_note" not in opened.structured_content
+
+
+async def test_a_leaving_client_gives_its_lease_back_with_delete(http_server):
+    """What the GUI's stdio relay does when its own client has gone: the server cannot see a client leave."""
+    async with httpx2.AsyncClient() as anonymous:
+        assert (await anonymous.delete(http_server)).status_code != 204, "only a lease cookie is a lease to release"
+    async with httpx2.AsyncClient() as http:  # keeps the cookie, as the relay's client does
+        assert (await http.post(http_server, json=INITIALIZE, headers=HEADERS)).status_code == 200
+        lease = http.cookies["mecha_lease"]
+        opened = await http.post(
+            http_server, json=tool_call("open_program", {"path": "/bin/sample.exe"}), headers=HEADERS
+        )
+        assert opened.status_code == 200
+        await http.post(http_server, json=tool_call("execute", {"code": "kept = 1"}, 3), headers=HEADERS)
+        foreign = await http.delete(http_server, headers={"host": "evil.example:8081"})
+        assert foreign.status_code in (400, 403, 421), "the release is behind the same Host check as the endpoint"
+        assert (await http.delete(http_server)).status_code == 204
+    held = await call_without_cookies(http_server, "execute", {"code": "kept", "lease_id": lease})
+    assert held["error"]["type"] == "PROGRAM_NOT_OPEN", "the lease, its binding and its variables are gone"

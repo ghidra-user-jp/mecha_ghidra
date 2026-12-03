@@ -37,6 +37,9 @@ class FakeTransaction:
     def getDescription(self) -> str:  # noqa: N802 - mirrors the Java name
         return self.description
 
+    def getID(self) -> int:  # noqa: N802
+        return id(self)
+
     def getOpenSubTransactions(self) -> list[str]:  # noqa: N802
         return list(self.entries.values())
 
@@ -56,6 +59,7 @@ class FakeProgram:
         self.undo_names: list[str] = []
         self.finished: list[FakeTransaction] = []
         self.threads: list[str] = []  # the thread of every startTransaction / undo
+        self.locked = False  # Ghidra's modification lock: held while it saves or a save prompt is up
         self._next = 0
         self._lock = threading.Lock()
 
@@ -65,7 +69,12 @@ class FakeProgram:
     def getCurrentTransactionInfo(self) -> FakeTransaction | None:  # noqa: N802
         return self.current
 
+    def isLocked(self) -> bool:  # noqa: N802
+        return self.locked
+
     def startTransaction(self, description: str) -> int:  # noqa: N802
+        # The real call retries for as long as the lock is held; on the Swing thread that never ends.
+        assert not self.locked, "DomainObjectLockedException: startTransaction would not return"
         with self._lock:
             self.threads.append(threading.current_thread().name)
             if self.current is None:
@@ -192,6 +201,7 @@ class StandInRuntime:
                 "token": token,
                 "log_level": "warning",
                 "on_serving": self._stop.append,
+                "on_release": self.app.release_lease,
             },
             daemon=True,
         )

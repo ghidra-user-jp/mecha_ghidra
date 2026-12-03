@@ -402,6 +402,35 @@ db.write('spin', spin)
         assert after == [None, True, "Set Comment", "CodeBrowser"], "rolled back, and the GUI thread is free again"
 
 
+async def test_a_write_under_ghidras_save_prompt_is_refused_and_ghidra_stays_responsive(live):
+    """While "Save Program?" waits, Ghidra holds the program's lock: a transaction started then would never
+    begin, on the very thread that has to close the prompt, and Ghidra would freeze for good."""
+    async with AnalysisClient(live.url) as client:
+        assert await value(client, "bool(program.isChanged())"), "the earlier edits are unsaved"
+        # The user closes the tab: Ghidra asks whether to save, and waits for them.
+        await value(client, "post_to_edt(lambda: gui_manager().closeProgram(program, False))")
+        assert await until(client, "modal_dialog_titles()") == ["Save Program?"]
+        assert await value(client, "(bool(program.isLocked()), program.getCurrentTransactionInfo() is None)") == [
+            True,
+            True,
+        ], "locked, and idle to a check that looks at transactions only"
+        refused = await run(client, "db.set_comment(base.add(6), 'under the prompt')")
+        assert refused["status"] == "error" and refused["error"]["type"] == "PROGRAM_BUSY", refused
+        details = refused["error"]["details"]
+        assert details["locked"] is True and details["modal_dialogs"] == ["Save Program?"]
+        # Nothing ran on the GUI thread that waits for the lock: it still answers, and reads go on.
+        assert (await value(client, "db.gui.context()"))["modal_dialogs"] == ["Save Program?"]
+        assert await value(client, "listing.getComment(CommentType.EOL, base.add(6))") is None
+        # The user cancels: the tab stays, the lock goes, and the same write works.
+        await value(client, "human_dismiss_dialogs()")
+        assert await until(client, "not modal_dialog_titles()")
+        assert await value(client, f"({PROGRAM!r} in gui_tabs(), bool(program.isLocked()))") == [True, False]
+        written = await value(
+            client, "db.set_comment(base.add(6), 'after the prompt')\nlisting.getComment(CommentType.EOL, base.add(6))"
+        )
+        assert written == "after the prompt"
+
+
 async def test_the_analysis_prompt_is_left_to_the_user(live):
     async with AnalysisClient(live.url) as client:
         card = await call(client, "open_program", {"path": UNANALYZED})

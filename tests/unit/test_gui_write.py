@@ -92,6 +92,50 @@ def test_the_swing_thread_checks_for_idle_again_and_the_write_retries(boundary, 
     assert all(len(item.entries) == 0 and item.status == "COMMITTED" for item in program.finished)
 
 
+def test_a_write_waits_for_ghidras_lock_and_never_starts_a_transaction_under_it(boundary, program):
+    """Ghidra holds the lock while a save prompt is up; a transaction started then would freeze the GUI."""
+    program.locked = True
+    threading.Timer(0.3, setattr, (program, "locked", False)).start()
+    started = time.monotonic()
+    boundary.transact(program, "Mecha: after the prompt", program.touch)
+    assert time.monotonic() - started >= 0.25
+    assert program.undo_names == ["Mecha: after the prompt"] and program.threads == ["fake-edt"]
+
+
+def test_a_write_gives_up_on_a_program_that_stays_locked_and_changes_nothing(edt, program):
+    boundary = WriteBoundary(idle_timeout=0.2, edt=edt)
+    program.locked = True
+    called = []
+    with pytest.raises(MechaError) as raised:
+        boundary.transact(program, "Mecha: never", lambda: called.append(1))
+    assert raised.value.code == "PROGRAM_BUSY" and raised.value.details["locked"] is True
+    assert "locked by Ghidra" in raised.value.message and "nothing was changed" in raised.value.message
+    assert called == [] and edt.runs == 0 and program.threads == [], "no transaction may be started under the lock"
+
+
+def test_the_swing_thread_finds_the_lock_a_prompt_took_meanwhile_and_the_write_retries(boundary, edt, program):
+    """The user closes the tab between the wait and the section: the prompt's lock is found on the Swing thread."""
+
+    def a_save_prompt_opens():
+        program.locked = True
+        threading.Timer(0.2, setattr, (program, "locked", False)).start()
+
+    edt.before_run = a_save_prompt_opens
+    boundary.transact(program, "Mecha: second try", program.touch)
+    assert edt.runs == 2, "the first attempt found the lock and must not have started a transaction"
+    assert program.undo_names == ["Mecha: second try"]
+
+
+def test_undo_is_refused_under_the_lock(edt, program):
+    boundary = WriteBoundary(idle_timeout=0.2, edt=edt)
+    boundary.transact(program, "Mecha: step", program.touch)
+    program.locked = True
+    with pytest.raises(MechaError) as raised:
+        boundary.undo(program, 1)
+    assert raised.value.code == "PROGRAM_BUSY" and raised.value.details["locked"] is True
+    assert program.undo_names == ["Mecha: step"]
+
+
 def test_a_python_exception_is_rolled_back_and_raised_on_the_calling_thread(boundary, edt, program):
     caller = threading.current_thread().name
 
@@ -231,20 +275,26 @@ def test_output_printed_on_the_swing_thread_reaches_the_callers_capture(boundary
 def test_a_section_that_writes_to_a_second_program_runs_in_place_and_never_waits(boundary, edt, program):
     other = FakeProgram("other.exe")
     busy = FakeProgram("busy.exe")
+    locked = FakeProgram("locked.exe")
+    locked.locked = True
     entry = human_edit(busy)
     seen = {}
 
     def outer():
         program.touch()
         seen["inner"] = boundary.transact(other, "Mecha: inner", other.touch)[1]
-        started = time.monotonic()
-        try:
-            boundary.transact(busy, "Mecha: cannot wait here", busy.touch)
-        except MechaError as exc:
-            seen["busy"] = (exc.code, time.monotonic() - started)
+        for name, target in (("busy", busy), ("locked", locked)):
+            started = time.monotonic()
+            try:
+                boundary.transact(target, "Mecha: cannot wait here", target.touch)
+            except MechaError as exc:
+                seen[name] = (exc.code, time.monotonic() - started, exc.message)
 
     boundary.transact(program, "Mecha: outer", outer)
     assert seen["inner"].committed and other.undo_names == ["Mecha: inner"]
-    assert seen["busy"][0] == "PROGRAM_BUSY" and seen["busy"][1] < 0.5, "the Swing thread must not wait"
+    for name in ("busy", "locked"):
+        assert seen[name][0] == "PROGRAM_BUSY" and seen[name][1] < 0.5, "the Swing thread must not wait"
+        assert "cannot wait" in seen[name][2]
+    assert locked.threads == [], "a section must not start a transaction under the lock either"
     assert edt.runs == 1
     busy.endTransaction(entry, True)

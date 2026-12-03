@@ -35,7 +35,10 @@ class LeaseInput(_Input):
     lease_id: str | None = Field(
         default=None,
         pattern=r"^[a-f0-9]{32}$",
-        description="Reuse the lease from open_program on clients without cookies.",
+        description=(
+            "The lease_id that open_program returned: it selects your open programs and variables. "
+            "Pass it with every call unless the client keeps HTTP cookies."
+        ),
     )
 
 
@@ -227,6 +230,7 @@ PROGRAM_SCHEMA = _result_schema(
         "analyzed": {"type": "boolean"},
         "analysis": {"type": "string"},
         "lease_id": {"type": "string"},
+        "lease_note": {"type": "string"},
         "image_base": {"type": "string"},
         "entry_point": {"type": "string"},
         "phase": {"type": "string"},

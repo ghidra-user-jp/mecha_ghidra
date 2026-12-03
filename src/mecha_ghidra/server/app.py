@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import logging
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -40,7 +41,7 @@ from pydantic import ValidationError
 from mecha_ghidra.config import Settings
 from mecha_ghidra.docs.digest import build_digest
 from mecha_ghidra.docs.index import SearchIndex, recipe_sources, split_recipe
-from mecha_ghidra.errors import BUSY, GUI_UNSUPPORTED, MechaError
+from mecha_ghidra.errors import BUSY, GUI_UNSUPPORTED, PROGRAM_NOT_OPEN, ExecutionInterrupted, MechaError
 from mecha_ghidra.runtime.backend import Backend, OpenSpec
 from mecha_ghidra.runtime.jobs import Job, JobRegistry
 from mecha_ghidra.runtime.operations import OperationLog
@@ -48,7 +49,7 @@ from mecha_ghidra.runtime.session import Workspace
 from mecha_ghidra.runtime.startup import StartupGate
 from mecha_ghidra.server.envelope import error_envelope, to_call_result
 from mecha_ghidra.server.tools import INSTRUCTIONS, ToolDef, build_tools
-from mecha_ghidra.server.transports import http_lease
+from mecha_ghidra.server.transports import http_lease, http_lease_is_new
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,17 @@ PROGRESS_INTERVAL_SECONDS = 2.0
 CANCEL_SETTLE_SECONDS = 10.0
 ADMISSION_POLL_SECONDS = 0.05
 STARTUP_WAIT_SECONDS = 30.0
+# For a call that named no lease over HTTP: neither a cookie nor lease_id.  Claude Code and Codex keep
+# no cookies, so without lease_id every call of theirs is a client of its own.
+_KEEP_LEASE_NOTE = (
+    "This client sent no lease cookie: pass this lease_id with every later call "
+    "(execute, list_programs, close_program, open_program). It keeps your open programs and variables."
+)
+_NO_LEASE_HINT = (
+    "This call named no lease, so it sees no open program. If you opened one before, repeat the call with "
+    "lease_id set to the value open_program returned (and pass it with every call). "
+    "Otherwise call open_program(path) and keep the lease_id it returns."
+)
 
 
 def package_version() -> str:
@@ -119,6 +131,22 @@ class MechaServer:
     def _owner(self, context: Any, arguments: Any) -> str:
         return arguments.lease_id or http_lease.get() or context.lifespan_context
 
+    @staticmethod
+    def _named_no_lease(arguments: Any) -> bool:
+        """An HTTP call without the lease cookie and without ``lease_id``: its lease exists for this call only."""
+        return http_lease_is_new.get() and getattr(arguments, "lease_id", None) is None
+
+    @staticmethod
+    def _explained(exc: BaseException, named_no_lease: bool) -> BaseException:
+        """PROGRAM_NOT_OPEN for a call that named no lease says so, instead of sending the model to open again."""
+        if isinstance(exc, MechaError) and exc.code == PROGRAM_NOT_OPEN and named_no_lease:
+            return MechaError(exc.code, exc.message, hint=_NO_LEASE_HINT, details=exc.details)
+        return exc
+
+    async def release_lease(self, lease: str) -> None:
+        """A client said it is leaving (``DELETE`` with its lease cookie): give up what it held."""
+        await anyio.to_thread.run_sync(self.workspace.release_client, lease)
+
     async def handle_list_tools(self, _context: Any, _params: Any) -> ListToolsResult:
         return self._tool_list
 
@@ -159,10 +187,15 @@ class MechaServer:
                 result = dict(result, operation_id=job.id)
                 if name == "open_program":
                     result["lease_id"] = job.owner
+                if name != "close_program" and self._named_no_lease(arguments):
+                    # Also for an execute against a program the server opened itself (--open): the
+                    # call worked, but its variables are under a lease the client never heard of.
+                    result["lease_id"] = job.owner
+                    result["lease_note"] = _KEEP_LEASE_NOTE
             else:
                 result = await self._handlers[name](context, arguments, started)
         except MechaError as exc:
-            result = error_envelope(exc)
+            result = error_envelope(self._explained(exc, self._named_no_lease(arguments)))
         except anyio.get_cancelled_exc_class():
             if job is not None and not job.dispatched.is_set():
                 job.finish({"status": "cancelled", "note": "Cancelled before dispatch."})
@@ -373,20 +406,43 @@ class MechaServer:
         running = [job.summary() for job in self.jobs.running() if job.owner == owner]
         if running:
             listing["jobs"] = running
+        if not listing["programs"] and self.workspace.sessions and self._named_no_lease(_arguments):
+            listing["lease_note"] = (
+                "This call named no lease, so no open program is listed. "
+                "Pass lease_id set to the value open_program returned."
+            )
         return listing
 
-    async def _close_program(self, _context: Any, arguments: Any, _started: float, job: Job) -> dict[str, Any]:
-        def close() -> dict[str, Any]:
-            job.dispatched.set()
-            if job.cancel_requested:
-                result = {"status": "cancelled"}
-                job.finish(result)
-                return result
-            result = self.workspace.close(arguments.program, arguments.save, job.owner, job)
-            job.finish(result)
-            return result
+    async def _close_program(self, context: Any, arguments: Any, started: float, job: Job) -> dict[str, Any]:
+        """Close on a thread of its own and wait for it like any job.
 
-        return await anyio.to_thread.run_sync(close)
+        A close waits for the workspace's binding lock, which another
+        program's open holds while it imports, or while Ghidra's GUI waits for
+        the user at a dialog: the reply deadline then answers ``running``.
+        """
+
+        named_no_lease = self._named_no_lease(arguments)  # read here: the thread has another context
+
+        def close() -> None:
+            try:
+                self.backend.attach_thread("mecha-close")
+            except Exception:
+                pass
+            try:
+                job.finish(self.workspace.close(arguments.program, arguments.save, job.owner, job))
+            except ExecutionInterrupted:
+                job.finish({"status": "cancelled"})
+            except BaseException as exc:
+                job.finish(error_envelope(self._explained(exc, named_no_lease)))
+            finally:
+                try:
+                    self.backend.detach_thread()
+                except Exception:
+                    pass
+
+        job.dispatched.set()
+        threading.Thread(target=close, name="mecha-close", daemon=True).start()
+        return await self._await_job(context, job, self._remaining(started))
 
     async def _job(self, context: Any, arguments: Any, started: float) -> dict[str, Any]:
         if arguments.action == "history":

@@ -44,13 +44,14 @@ from mecha_ghidra.errors import (
 from mecha_ghidra.gui import readiness
 from mecha_ghidra.gui.edt import modal_dialog_titles, post_to_edt
 from mecha_ghidra.gui.launch import GuiLaunch
-from mecha_ghidra.gui.write import PROGRAM_BUSY, WriteBoundary, refuse_in_section, unsupported
+from mecha_ghidra.gui.write import WriteBoundary, blocked_by, busy_error, refuse_in_section, unsupported
 from mecha_ghidra.runtime import jvm
 from mecha_ghidra.runtime.backend import Capabilities, OpenSpec, ProgramHandle, TransactionOutcome
 from mecha_ghidra.runtime.headless import (
     MAX_PROJECT_FILES,
     PROGRAM_CONTENT_TYPE,
     describe_program,
+    open_transaction_info,
     shared_state,
     split_project_location,
     undo_marker,
@@ -208,8 +209,10 @@ def save_in_gui(
     A save while another transaction is open makes Ghidra offer to force it
     ("Save Program (Busy)"), and forcing rolls that transaction back: so the
     save waits for idle first, and the Swing thread checks again right before
-    saving.  A program that cannot be saved in place would make Ghidra ask for
-    Save As; that is an error here instead of a dialog.
+    saving.  A program Ghidra has locked is being saved already, or a save
+    prompt of the user's is up: that counts as busy too, and nothing is saved
+    behind the prompt.  A program that cannot be saved in place would make
+    Ghidra ask for Save As; that is an error here instead of a dialog.
     """
     domain_file = program.getDomainFile()
     if not bool(program.canSave()) or domain_file is None or bool(domain_file.isReadOnly()):
@@ -232,9 +235,9 @@ def save_in_gui(
         def save(outcome: dict[str, Any] = outcome, work: readiness.PostedWork = work) -> None:
             if not work.begin():
                 return  # the caller gave up waiting: saving now would contradict its error
-            busy = program.getCurrentTransactionInfo()
-            if busy is not None:
-                outcome["busy"] = str(busy.getDescription())
+            blocker = blocked_by(program)
+            if blocker is not None:
+                outcome["busy"] = blocker
                 return
             try:
                 manager.saveProgram(program)  # on the Swing thread this saves before it returns
@@ -250,11 +253,7 @@ def save_in_gui(
             break
     dialogs = f" (dialogs seen: {', '.join(seen)})" if seen else ""
     if "busy" in outcome:
-        raise MechaError(
-            PROGRAM_BUSY,
-            f"{program.getName()} has another transaction open ({outcome['busy']}); nothing was saved",
-            hint="Ghidra's auto-analysis or a command of the user is still running. Retry when it has ended.",
-        )
+        raise busy_error(program, outcome["busy"], nothing="saved")
     if "done" not in outcome:
         raise MechaError(
             "SAVE_FAILED",
@@ -629,8 +628,9 @@ class GuiBackend:
         return self.boundary.transact(handle.program, description, fn, cancel=self._cancel_probe())
 
     def open_transaction(self, handle: ProgramHandle) -> dict[str, Any] | None:
-        """Always None: an open transaction here may be the user's or Ghidra's, not a leak of ours."""
-        return None
+        """What is open right now.  It may be the user's or Ghidra's, not a leak of ours: the session
+        reports only one that appeared during a call, and never refuses a write for it."""
+        return open_transaction_info(handle.program)
 
     def rollback_open_transaction(self, handle: ProgramHandle) -> list[str]:
         raise MechaError(

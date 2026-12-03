@@ -21,13 +21,17 @@ import signal
 import socket
 import threading
 import uuid
+from collections.abc import Awaitable
 from typing import Any, Callable
 
-from mcp.server.transport_security import TransportSecuritySettings
+from mcp.server.transport_security import TransportSecurityMiddleware, TransportSecuritySettings
 from starlette.requests import Request
 
 logger = logging.getLogger(__name__)
 http_lease: contextvars.ContextVar[str | None] = contextvars.ContextVar("mecha_http_lease", default=None)
+# True while a request is handled that came without the lease cookie.  Its lease was made up for it, and
+# a client that keeps no cookies (Claude Code, Codex) will not present it again: it has to pass lease_id.
+http_lease_is_new: contextvars.ContextVar[bool] = contextvars.ContextVar("mecha_http_lease_is_new", default=False)
 
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 _WILDCARD_HOSTS = ("0.0.0.0", "::")  # noqa: S104 - compared, not bound
@@ -89,14 +93,30 @@ class BearerToken:
         await self.app(scope, receive, send)
 
 
-def build_http_app(server: Any, *, host: str, path: str, token: str | None) -> Any:
+def build_http_app(
+    server: Any,
+    *,
+    host: str,
+    path: str,
+    token: str | None,
+    on_release: Callable[[str], Awaitable[None]] | None = None,
+) -> Any:
+    """The MCP endpoint, with the lease cookie around it.
+
+    Stateless HTTP has no end of a client's connection, so nothing releases a
+    lease by itself.  A client that knows it is leaving says so with ``DELETE``
+    on the endpoint, carrying its lease cookie (the GUI's stdio relay does,
+    when its own client has gone); ``on_release`` then frees that lease.
+    """
+    security = transport_security(host)
     app = server.streamable_http_app(
         streamable_http_path=normalize_http_path(path),
         stateless_http=True,
         json_response=False,
-        transport_security=transport_security(host),
+        transport_security=security,
         host=host,
     )
+    guard = TransportSecurityMiddleware(security)
 
     async def with_lease(scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -104,8 +124,18 @@ def build_http_app(server: Any, *, host: str, path: str, token: str | None) -> A
             return
         cookie = Request(scope).cookies.get("mecha_lease", "")
         valid = len(cookie) == 32 and all(c in "0123456789abcdef" for c in cookie)
+        if valid and scope["method"] == "DELETE" and on_release is not None:
+            refused = await guard.validate_request(Request(scope, receive))
+            if refused is not None:
+                await refused(scope, receive, send)
+                return
+            await on_release(cookie)
+            await send({"type": "http.response.start", "status": 204, "headers": [(b"content-length", b"0")]})
+            await send({"type": "http.response.body", "body": b""})
+            return
         lease = cookie if valid else uuid.uuid4().hex
         marker = http_lease.set(lease)
+        fresh = http_lease_is_new.set(not valid)
 
         async def send_with_cookie(message: Any) -> None:
             if not valid and message["type"] == "http.response.start":
@@ -116,6 +146,7 @@ def build_http_app(server: Any, *, host: str, path: str, token: str | None) -> A
         try:
             await app(scope, receive, send_with_cookie)
         finally:
+            http_lease_is_new.reset(fresh)
             http_lease.reset(marker)
 
     return BearerToken(with_lease, token) if token else with_lease
@@ -177,13 +208,14 @@ def serve_http(
     log_level: str,
     on_serving: Callable[[Callable[[], None]], None],
     sock: socket.socket | None = None,
+    on_release: Callable[[str], Awaitable[None]] | None = None,
 ) -> None:
     """Serve HTTP until a shutdown signal.  ``on_serving(stop)`` gets a function that ends the server."""
 
     async def run() -> None:
         import uvicorn
 
-        app = build_http_app(server, host=host, path=path, token=token)
+        app = build_http_app(server, host=host, path=path, token=token, on_release=on_release)
         level = {"warn": "warning", "fatal": "critical"}.get(log_level.lower(), log_level.lower())
         config = uvicorn.Config(app, host=host, port=port, log_level=level)
         http_server = uvicorn.Server(config)
@@ -201,6 +233,8 @@ def serve_http(
 __all__ = [
     "BearerToken",
     "build_http_app",
+    "http_lease",
+    "http_lease_is_new",
     "normalize_http_path",
     "serve_http",
     "serve_stdio",

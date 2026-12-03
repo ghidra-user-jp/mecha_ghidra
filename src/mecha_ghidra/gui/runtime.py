@@ -279,7 +279,13 @@ class GuiRuntime:
         from mecha_ghidra.server.transports import serve_http
 
         try:
-            serve_http(self.app.server, log_level=self.settings.log_level, on_serving=self._on_serving, **listener)
+            serve_http(
+                self.app.server,
+                log_level=self.settings.log_level,
+                on_serving=self._on_serving,
+                on_release=self.app.release_lease,
+                **listener,
+            )
         except BaseException:
             logger.exception("the MCP server stopped with an error")
         finally:

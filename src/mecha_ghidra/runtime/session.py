@@ -43,6 +43,12 @@ _OPEN_TRANSACTION_HINT = (
     "db.rollback_open_transaction(). Until then db write methods are refused. "
     "Prefer db.write('description', fn), which cannot leak."
 )
+_GUI_OPEN_TRANSACTION_HINT = (
+    "This transaction was not open when the call began and still is. If this code started it with "
+    "program.startTransaction(), end it now: program.endTransaction(<the id it returned>, True). "
+    "If it is the user's or Ghidra's own (auto-analysis, a command), leave it: it ends by itself. "
+    "While it is open, db writes wait and the user's edits join it. db.write('description', fn) cannot leak."
+)
 
 
 @contextmanager
@@ -93,6 +99,7 @@ class ProgramSession:
         self._changes: list[tuple[str, str]] = []
         self._write_depth = 0
         self._undo_marker: Any = None
+        self._transaction_before: dict[str, Any] | None = None
         self._timeout_timer: threading.Timer | None = None
         self._java_thread: Any = None
         # Optional parts of the API; the workspace sets them when the backend offers them.
@@ -101,6 +108,11 @@ class ProgramSession:
         self.bsim: Any = None
         self._queue: queue.SimpleQueue[tuple[Job, Callable[[Job], dict[str, Any]]] | None] = queue.SimpleQueue()
         self._busy = threading.Lock()
+        # An interrupt and the end of the job it is for exclude each other: cancelling the monitor
+        # runs its listeners (the decompiler's ends its process) and can outlast the job, and what
+        # the interrupt arms after that would stop the next job on this program instead.
+        self._interrupt_lock = threading.Lock()
+        self._ended: Job | None = None  # the job whose code has ended: an interrupt for it comes too late
         self._borrowed: set[ProgramSession] = set()
         self._borrower: ProgramSession | None = None
         from mecha_ghidra.api.database import Database
@@ -262,6 +274,8 @@ class ProgramSession:
         self.monitor = self.backend.new_monitor(timeout)
         self._changes = []
         self._undo_marker = self.backend.undo_marker(self.handle)
+        # In the GUI an open transaction may be the user's: only one that appears during the call is reported.
+        self._transaction_before = self.backend.open_transaction(self.handle) if self.backend.capabilities.gui else None
         namespace = self.namespace
         namespace["db"] = self.db
         namespace["program"] = namespace["currentProgram"] = self.handle.program
@@ -289,6 +303,11 @@ class ProgramSession:
             if leaked is not None and not self.backend.capabilities.gui:
                 leaked["hint"] = _OPEN_TRANSACTION_HINT
                 state["open_transaction"] = leaked
+            elif leaked is not None and leaked != self._transaction_before:
+                # Whose it is cannot be told (the user's command, auto-analysis, or this code's own
+                # startTransaction): say that it is there, and what to do in each case.
+                leaked["hint"] = _GUI_OPEN_TRANSACTION_HINT
+                state["open_transaction"] = leaked
         except Exception as exc:  # a closed or broken program must not hide the result
             state["modified"] = bool(changes)
             state["state_error"] = f"{type(exc).__name__}: {exc}"
@@ -305,29 +324,33 @@ class ProgramSession:
 
     def interrupt(self, reason: str = "cancelled", job: Job | None = None) -> None:
         """Stop the running job: cancel its monitor, then raise in its Python code."""
-        current = self.current_job
-        if current is None or current.done.is_set() or (job is not None and job is not current):
-            return
-        if self.cancel_reason is None:
-            self.cancel_reason = reason
-        monitor = self.monitor
-        if monitor is not None:
-            try:
-                monitor.cancel()
-            except Exception:
-                pass
-        if self._thread.ident is not None:
-            self.interrupter.arm(self._thread.ident, self.cancel_reason)
+        with self._interrupt_lock:
+            current = self.current_job
+            if current is None or current is self._ended or current.done.is_set():
+                return
+            if job is not None and job is not current:
+                return
+            if self.cancel_reason is None:
+                self.cancel_reason = reason
+            monitor = self.monitor
+            if monitor is not None:
+                try:
+                    monitor.cancel()
+                except Exception:
+                    pass
+            if self._thread.ident is not None:
+                self.interrupter.arm(self._thread.ident, self.cancel_reason)
         _timer(JAVA_INTERRUPT_GRACE_SECONDS, self._escalate, current)
 
     def _escalate(self, job: Job) -> None:
-        if job.done.is_set() or self.current_job is not job:
-            return
-        if self._java_thread is not None:
-            try:
-                self.backend.interrupt_thread(self._java_thread)
-            except Exception:
-                pass
+        with self._interrupt_lock:
+            if job.done.is_set() or self.current_job is not job or job is self._ended:
+                return
+            if self._java_thread is not None:
+                try:
+                    self.backend.interrupt_thread(self._java_thread)
+                except Exception:
+                    pass
         _timer(ABANDON_GRACE_SECONDS, self._abandon, job)
 
     def _abandon(self, job: Job) -> None:
@@ -419,11 +442,13 @@ class ProgramSession:
                 if self._timeout_timer is not None:
                     self._timeout_timer.cancel()
                     self._timeout_timer = None
-                self.interrupter.disarm()
-                try:
-                    self.backend.clear_interrupt()
-                except Exception:
-                    pass
+                with self._interrupt_lock:  # after an interrupt that is under way, and before any later one
+                    self._ended = job
+                    self.interrupter.disarm()
+                    try:
+                        self.backend.clear_interrupt()
+                    except Exception:
+                        pass
             result.setdefault("elapsed_ms", job.elapsed_ms())
             job.finish(result)
             self.cancel_reason = None
@@ -434,6 +459,13 @@ class ProgramSession:
         for filename in self.kept_sources:
             linecache.cache.pop(filename, None)
         self.kept_sources.clear()
+        # Also after a program closed behind our back (a GUI tab): nothing else ends its decompiler
+        # process.  Not once the GUI's JVM is exiting: no call may enter it then.
+        if not getattr(self.backend, "gone", False):
+            try:
+                self.db.dispose()
+            except Exception:
+                logger.debug("disposing the decompiler of %s failed", self.key, exc_info=True)
         try:
             self.backend.detach_thread()
         except Exception:
@@ -521,7 +553,12 @@ class Workspace:
             return session.submit(job, run, wait=0)
 
     def release_client(self, owner: str) -> None:
-        """Release stream-owned bindings once admitted work has settled."""
+        """Release a departed client's bindings once its admitted work has settled.
+
+        What the client opened is closed as its own ``close_program`` would.
+        A program the server opened itself (``--open``) only loses this
+        client's binding and variables: it stays for the next client.
+        """
         pending = [job for job in self.jobs.running() if job.owner == owner]
 
         def release() -> None:
@@ -530,6 +567,12 @@ class Workspace:
             with self._lock:
                 keys = list(self._leases.get(owner, ()))
             for key in keys:
+                with self._lock:
+                    if key in self._preopened:
+                        self._leases[owner].pop(key, None)
+                        if key in self.sessions:
+                            self.sessions[key].namespaces.pop(owner, None)
+                        continue
                 try:
                     self.close(key, None, owner)
                 except MechaError:
@@ -786,6 +829,8 @@ class Workspace:
         self, program: str | None, save: bool | None, owner: str | None = None, job: Job | None = None
     ) -> dict[str, Any]:
         with self._binding_lock:
+            if job is not None and job.cancel_requested:
+                raise ExecutionInterrupted("cancelled")  # cancelled while another program's open held the lock
             return self._close(program, save, owner, job)
 
     def _close(self, program: str | None, save: bool | None, owner: str | None, job: Job | None) -> dict[str, Any]:
@@ -809,12 +854,21 @@ class Workspace:
                 session.key in held for other, held in self._leases.items() if other != owner
             )
         if shared:
-            # A reader working through another lease can continue during release.
-            # Only an explicit save needs exclusive access to the program.
-            if save and not session._busy.acquire(timeout=2):
+            # Another lease holds the program too, so it stays open; this one is released.  The other
+            # holder may be a client that left without closing (over HTTP nothing tells), so the
+            # changes are saved here as a close saves them, not left for a last close that may never
+            # come.  A call of the other client that is running is not waited for beyond a moment:
+            # only an explicit save insists.
+            with self._lock:
+                running = (session._borrower or session).current_job
+                if running and running.owner == owner and not running.done.is_set():
+                    raise MechaError(BUSY, f"{session.name} still has work on this lease")
+            holding = bool(do_save) and session._busy.acquire(timeout=2)
+            if save and not holding:
                 raise MechaError(BUSY, f"{session.name} is busy")
             try:
-                saved = bool(save and self.backend.unsaved(session.handle))
+                unsaved = bool(self.backend.unsaved(session.handle))
+                saved = holding and unsaved
                 if saved:
                     self.backend.save(session.handle, None)
                     if job:
@@ -826,9 +880,23 @@ class Workspace:
                     self._leases[owner].pop(session.key)
                     session.namespaces.pop(owner, None)
                     current = next(reversed(self._leases[owner]), None)
-                return {"status": "ok", "closed": session.key, "saved": saved, "current": current, "released": True}
+                released: dict[str, Any] = {
+                    "status": "ok",
+                    "closed": session.key,
+                    "saved": saved,
+                    "current": current,
+                    "released": True,
+                }
+                if unsaved and not saved:
+                    released["note"] = (
+                        "The program stays open in Ghidra; nothing was saved or discarded."
+                        if capabilities.gui
+                        else "Another client still has this program open: its unsaved changes were kept, "
+                        "not saved. db.save() or close_program(save=true) saves them."
+                    )
+                return released
             finally:
-                if save:
+                if holding:
                     session._busy.release()
         unsaved = session.close(save=bool(do_save), wait=2.0, job=job)
         with self._lock:

@@ -141,6 +141,22 @@ def test_cancel_through_the_job(session, workspace):
     assert job.status == "cancelled"
 
 
+def test_an_interrupt_that_outlasts_its_call_does_not_stop_the_next_one(run, backend, monkeypatch):
+    """Cancelling the monitor runs its listeners (the decompiler's ends its process), so the interrupt can
+    still be under way when the call it stopped has ended: what it arms then must not hit the next call."""
+    from tests.fakes import FakeMonitor
+
+    class SlowToCancel(FakeMonitor):
+        def cancel(self):
+            super().cancel()
+            time.sleep(0.4)
+
+    monkeypatch.setattr(backend, "new_monitor", SlowToCancel)
+    assert run("monitor.wait(10)", timeout=0.2)["status"] == "timeout"  # ends as soon as the monitor is cancelled
+    after = run("import time\ntime.sleep(0.6)\nx = 20\nx + 22")
+    assert after["status"] == "ok" and after["result"] == 42, after
+
+
 def test_settrace_strategy_also_interrupts(session, run, monkeypatch):
     session.interrupter = make_interrupter(prefer="settrace")
     assert session.interrupter.strategy == "settrace"

@@ -14,6 +14,12 @@ Over stateless HTTP a ``notifications/cancelled`` cannot reach the request it
 names; closing that request's response stream is the cancel, so the relay
 does that instead of forwarding the notification.
 
+The runtime keeps each client's open programs and variables under a lease,
+which it tells apart by a cookie the relay keeps.  The runtime cannot see a
+client leave, so a relay whose client has closed stdin gives its lease back
+(``DELETE`` on the endpoint): the variables are freed and the bindings
+released, while the programs stay open in Ghidra.
+
 The runtime outlives its clients, and a relay never starts it twice: once it
 is gone, every tool call answers ``RUNTIME_UNAVAILABLE``.  A relay without a
 runtime still answers ``initialize`` and ``tools/list`` itself (the tools are
@@ -63,6 +69,8 @@ logger = logging.getLogger(__name__)
 RUNTIME_MODULE = "mecha_ghidra.gui.runtime"
 _LOG_TAIL_BYTES = 4000
 _CONNECT_TIMEOUT_SECONDS = 5.0
+# How long a relay that is ending waits for the runtime to take its lease back.
+_RELEASE_TIMEOUT_SECONDS = 5.0
 _METHOD_NOT_FOUND = -32601
 _INVALID_PARAMS = -32602
 _INTERNAL_ERROR = -32603
@@ -501,6 +509,15 @@ class Relay:
             finally:
                 self._client = None
 
+    async def release(self) -> None:
+        """Give this client's lease back to the runtime; a runtime that does not answer has none to free."""
+        if self._client is None or self.record is None or self.refusal is not None:
+            return
+        try:
+            await self._client.delete(self.record.endpoint, timeout=_RELEASE_TIMEOUT_SECONDS)
+        except httpx2.HTTPError as exc:
+            logger.debug("could not release the lease at the Ghidra GUI runtime: %r", exc)
+
     # ------------------------------------------------------------------ one message
 
     async def handle(self, message: dict[str, Any], send: Send) -> None:
@@ -761,6 +778,7 @@ async def serve_stdio(relay: Relay) -> None:
                 task.cancel()
             if still:
                 await asyncio.wait(still, timeout=5)
+        await relay.release()
     finally:
         wire.close()
 

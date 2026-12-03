@@ -8,6 +8,14 @@ the human's may join Mecha's:
 
 * **wait for idle**: before a write starts, wait (bounded) until the program
   has no open transaction; otherwise fail with nothing done;
+* **never start under Ghidra's lock**: the GUI holds the program's
+  modification lock while it saves and while its save prompts wait for the
+  user (closing a changed tab, Save As, exit).  No transaction is open then,
+  so the program looks idle, but ``startTransaction`` does not return until
+  the lock is released, and the thread that releases it is the Swing thread
+  the section would be blocking.  A locked program therefore counts as busy.
+  The GUI takes and releases that lock on the Swing thread, so the check
+  made there cannot be overtaken by it;
 * **the whole section runs on the Swing thread**, where the human's GUI edits
   also run, so they cannot land inside it.  The section checks for idle again
   there: a GUI command leaves a short background transaction behind, and a
@@ -37,6 +45,7 @@ from typing import Any, Callable, TypeVar
 
 from mecha_ghidra.config import STREAM_CAPTURE_CHARS
 from mecha_ghidra.errors import GUI_UNSUPPORTED, WRITE_SECTION, ExecutionInterrupted, MechaError
+from mecha_ghidra.gui.edt import modal_dialog_titles
 from mecha_ghidra.runtime.backend import TRANSACTION_PREFIX, TransactionOutcome
 from mecha_ghidra.runtime.interrupt import USER_FILENAME_PREFIX
 from mecha_ghidra.runtime.streams import BoundedText, install_routing
@@ -52,6 +61,9 @@ POLL_SECONDS = 0.05
 JOINED_SETTLE_SECONDS = 10.0
 _CANCEL_CHECK_SECONDS = 0.05
 
+# What ``blocked_by`` answers for a program under Ghidra's modification lock (compared by identity).
+LOCK = "Ghidra's lock"
+
 CancelProbe = Callable[[], "str | None"]
 
 
@@ -64,16 +76,39 @@ def open_transaction(program: Any) -> str | None:
     return ", ".join(names) or str(info.getDescription())
 
 
-def busy_error(program: Any, transaction: str) -> MechaError:
-    return MechaError(
-        PROGRAM_BUSY,
-        f"{program.getName()} has another transaction open ({transaction}); nothing was changed",
-        hint=(
+def blocked_by(program: Any) -> str | None:
+    """What keeps a write from starting on ``program`` right now: the open transaction's entries, ``LOCK``, or None."""
+    transaction = open_transaction(program)
+    if transaction is None and bool(program.isLocked()):
+        return LOCK
+    return transaction
+
+
+def busy_error(program: Any, blocker: str, *, nothing: str = "changed", cannot_wait: bool = False) -> MechaError:
+    """PROGRAM_BUSY for what ``blocked_by`` found; ``cannot_wait`` when the caller is the Swing thread itself."""
+    name = program.getName()
+    if blocker is LOCK:
+        dialogs = modal_dialog_titles()
+        shown = f" (Ghidra shows: {', '.join(repr(title) for title in dialogs)})" if dialogs else ""
+        message = f"{name} is locked by Ghidra: it is being saved, or a save prompt waits for the user{shown}"
+        hint = "Ask the user to answer Ghidra's dialog, or wait for the save to end, then retry. Reads work meanwhile."
+        details: dict[str, Any] = {"locked": True, "modal_dialogs": dialogs}
+    else:
+        message = f"{name} has another transaction open ({blocker})"
+        hint = (
             "Ghidra's auto-analysis or a command of the user is still running on this program. "
-            "Reads work meanwhile; retry the write when it has ended."
-        ),
-        details={"transaction": transaction},
-    )
+            "Reads work meanwhile; retry when it has ended. If the name is a transaction your own code "
+            "started with program.startTransaction(), end it: program.endTransaction(id, True)."
+        )
+        details = {"transaction": blocker}
+    if cannot_wait:
+        return MechaError(
+            PROGRAM_BUSY,
+            f"{message}, and a write section cannot wait for it: it runs on Ghidra's GUI thread",
+            hint="Do this before or after db.write(), not inside the function passed to it.",
+            details=details,
+        )
+    return MechaError(PROGRAM_BUSY, f"{message}; nothing was {nothing}", hint=hint, details=details)
 
 
 class _SwingEdt:
@@ -184,34 +219,28 @@ class WriteBoundary:
     # ------------------------------------------------------------------ waiting for the program
 
     def wait_until_idle(self, program: Any, deadline: float | None = None, cancel: CancelProbe | None = None) -> None:
-        """Return once ``program`` has no open transaction; PROGRAM_BUSY at the deadline, with nothing done."""
+        """Return once ``program`` has no open transaction and no lock; PROGRAM_BUSY at the deadline, nothing done."""
         if deadline is None:
             deadline = time.monotonic() + self.idle_timeout
         while True:
-            transaction = open_transaction(program)
-            if transaction is None:
+            blocker = blocked_by(program)
+            if blocker is None:
                 return
             reason = cancel() if cancel is not None else None
             if reason is not None:
                 raise ExecutionInterrupted(reason)
             if time.monotonic() >= deadline:
-                raise busy_error(program, transaction)
+                raise busy_error(program, blocker)
             self._sleep(POLL_SECONDS)
 
     def when_idle(self, program: Any, body: Callable[[], T], cancel: CancelProbe | None = None) -> T:
-        """Run ``body`` on the Swing thread once the program has no open transaction."""
+        """Run ``body`` on the Swing thread once the program has no open transaction and no lock."""
         if self._edt.is_edt():
             # Already inside a section (it writes to a second program): the Swing thread cannot wait
-            # for another thread's transaction, and must never join it.
-            transaction = open_transaction(program)
-            if transaction is not None:
-                raise MechaError(
-                    PROGRAM_BUSY,
-                    f"{program.getName()} has a transaction open ({transaction}), and a write section cannot wait "
-                    "for it: it runs on Ghidra's GUI thread",
-                    hint="Do this before or after db.write(), not inside the function passed to it.",
-                    details={"transaction": transaction},
-                )
+            # for another thread's transaction or for the lock, and must never join or block on them.
+            blocker = blocked_by(program)
+            if blocker is not None:
+                raise busy_error(program, blocker, cannot_wait=True)
             return body()
         deadline = time.monotonic() + self.idle_timeout
         while True:
@@ -219,17 +248,17 @@ class WriteBoundary:
             attempt: dict[str, Any] = {}
 
             def run(attempt: dict[str, Any] = attempt) -> None:
-                transaction = open_transaction(program)
-                if transaction is not None:
-                    attempt["busy"] = transaction
+                blocker = blocked_by(program)
+                if blocker is not None:
+                    attempt["busy"] = blocker
                     return
                 attempt["value"] = body()
 
             self._edt.run(run)
             if "busy" not in attempt:
                 return attempt.get("value")  # type: ignore[return-value]
-            # A GUI command's background transaction was open by the time the Swing thread got to
-            # us: wait again, up to the same deadline.
+            # A GUI command's background transaction was open, or a save prompt had taken the lock,
+            # by the time the Swing thread got to us: wait again, up to the same deadline.
             if time.monotonic() >= deadline:
                 raise busy_error(program, attempt["busy"])
             self._sleep(POLL_SECONDS)
@@ -338,7 +367,9 @@ __all__ = [
     "IDLE_TIMEOUT_SECONDS",
     "PROGRAM_BUSY",
     "TRANSACTION_NOT_COMMITTED",
+    "LOCK",
     "WriteBoundary",
+    "blocked_by",
     "busy_error",
     "open_transaction",
     "refuse_in_section",

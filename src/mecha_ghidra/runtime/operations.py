@@ -1,8 +1,18 @@
-"""Durable acknowledgements for MCP operations. Never store Python or analysis output."""
+"""Durable acknowledgements for MCP operations. Never store Python or analysis output.
+
+Every edit made through ``db`` is one committed row, so that a server that
+dies keeps what it had observed.  The journal runs in SQLite's write-ahead
+mode with ``synchronous=NORMAL``: a commit is handed to the operating system
+without waiting for the disk, which survives the end of this process (what a
+receipt is for) and costs microseconds instead of a disk flush per edit.  A
+power failure can lose the last commits, never the file.  Receipts older than
+``RETENTION_DAYS`` are dropped when the journal is opened.
+"""
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -10,6 +20,11 @@ from pathlib import Path
 from typing import Any
 
 from mecha_ghidra.errors import MechaError
+
+logger = logging.getLogger(__name__)
+
+# How long a receipt is kept: it answers a retry or a look after a lost reply or a restart.
+RETENTION_DAYS = 30
 
 
 class OperationLog:
@@ -25,6 +40,12 @@ class OperationLog:
                 fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
                 os.close(fd)
             db = sqlite3.connect(self.path or ":memory:", check_same_thread=False)
+            try:
+                # A filesystem without write-ahead logging answers with the mode it keeps.
+                if str(db.execute("PRAGMA journal_mode=WAL").fetchone()[0]).lower() == "wal":
+                    db.execute("PRAGMA synchronous=NORMAL")
+            except sqlite3.Error:
+                logger.warning("the operation journal keeps SQLite's default journal mode", exc_info=True)
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS operations (
                     id TEXT PRIMARY KEY, kind TEXT NOT NULL, fingerprint TEXT NOT NULL,
@@ -36,6 +57,14 @@ class OperationLog:
                 );
                 CREATE INDEX IF NOT EXISTS operation_events ON events(operation, seq);
             """)
+            with db:  # an operation's events go with it, so a receipt is whole or gone
+                expired = (f"-{RETENTION_DAYS} days",)
+                db.execute(
+                    "DELETE FROM events WHERE operation IN "
+                    "(SELECT id FROM operations WHERE accepted_at < datetime('now', ?))",
+                    expired,
+                )
+                db.execute("DELETE FROM operations WHERE accepted_at < datetime('now', ?)", expired)
             self._db = db
         return self._db
 
@@ -120,3 +149,6 @@ class OperationLog:
             if self._db is not None:
                 self._db.close()
                 self._db = None
+
+
+__all__ = ["RETENTION_DAYS", "OperationLog"]

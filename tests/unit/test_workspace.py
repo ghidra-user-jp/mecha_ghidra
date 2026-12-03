@@ -7,7 +7,7 @@ import pytest
 from mecha_ghidra.config import Settings
 from mecha_ghidra.errors import MechaError
 from mecha_ghidra.runtime.backend import Capabilities, OpenSpec
-from mecha_ghidra.runtime.jobs import JobRegistry
+from mecha_ghidra.runtime.jobs import Job, JobRegistry
 from mecha_ghidra.runtime.session import Workspace
 from tests.fakes import FakeBackend, wait_until
 
@@ -132,6 +132,31 @@ def test_program_closed_behind_our_back_is_forgotten(workspace, backend):
         workspace.resolve(None)
     assert "no longer open" in raised.value.message
     assert workspace.sessions == {}
+
+
+def test_a_forgotten_program_ends_its_decompiler(workspace, backend):
+    """Nothing but ``dispose`` ends a decompiler's native process, and a tab closed in Ghidra skips ``close``."""
+    open_program(workspace)
+    session = workspace.resolve(None)
+    disposed = []
+    session.db._decompiler._interface = type("Interface", (), {"dispose": lambda self: disposed.append(True)})()
+    backend.files["/sample.exe"].closed = True
+    with pytest.raises(MechaError):
+        workspace.resolve(None)
+    assert wait_until(lambda: disposed == [True])
+
+
+def test_a_departed_client_closes_what_it_opened_and_leaves_the_servers_own_programs(workspace, backend):
+    open_program(workspace)  # without an owner, as --open does
+    own = workspace.start_open(OpenSpec(path="/bin/own.exe"), Job("open_program", None, owner="client-a"))
+    assert own.done.wait(10)
+    session = workspace.resolve("/sample.exe", "client-a")
+    session.namespaces["client-a"] = {"kept": 1}
+    workspace.release_client("client-a")
+    assert backend.files["/own.exe"].closed and "/own.exe" not in workspace.sessions
+    assert workspace.sessions["/sample.exe"] is session and not backend.files["/sample.exe"].closed
+    assert "client-a" not in session.namespaces and "client-a" not in workspace._leases
+    assert workspace.resolve(None, "client-b") is session, "the next client still finds the --open program"
 
 
 def test_shutdown_saves_changed_programs(backend, settings):

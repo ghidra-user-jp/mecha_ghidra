@@ -254,6 +254,7 @@ def serve_headless(settings: Settings) -> int:
                 token=settings.auth_token,
                 log_level=settings.log_level,
                 on_serving=on_serving,
+                on_release=app.release_lease,
             )
             if gate.error is not None:
                 logger.error("start-up failed: %s", gate.error)

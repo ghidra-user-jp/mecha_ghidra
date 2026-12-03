@@ -140,6 +140,21 @@ async def test_a_cancel_closes_the_request_and_stops_the_work(runtime, registry)
     assert content(after)["result"] == "free again"
 
 
+async def test_a_relay_gives_its_lease_back_once_its_client_is_gone(runtime, registry):
+    """The runtime cannot see a client leave; without this every past client's variables would stay."""
+    workspace = runtime.app.workspace
+    relay = Relay(SETTINGS, record=runtime.record(registry), registry=registry)
+    async with relay.connected():
+        await ask(relay, INITIALIZE)
+        assert content((await ask(relay, call("open_program", {"path": "/bin/sample.exe"})))[-1])["status"] == "ok"
+        await ask(relay, call("execute", {"code": "kept = bytearray(1000)"}, 3))
+        session = workspace.sessions["/sample.exe"]
+        assert len(workspace._leases) == 1 and len(session.namespaces) == 1
+        await relay.release()
+        assert await asyncio.to_thread(wait_until, lambda: not workspace._leases and not workspace.sessions, 10)
+    assert not session.namespaces or session.closed
+
+
 async def test_after_the_runtime_dies_calls_are_refused_and_nothing_is_restarted(runtime, registry):
     record = runtime.record(registry)
     registry.write(record)
@@ -313,6 +328,10 @@ async def test_stdio_relays_started_by_the_cli_share_one_runtime(tmp_path, mode)
                 shared = await second.call_tool("execute", {"code": "'second relay'"})
                 assert shared.structured_content["program"] == "/sample.exe"
                 assert shared.structured_content["result"] == "second relay"
+                assert len(stand_in.app.workspace._leases) == 2
+            # The second client is gone: its relay gave the lease back, the first one's is untouched.
+            assert await asyncio.to_thread(wait_until, lambda: len(stand_in.app.workspace._leases) == 1, 10)
+            assert (await first.call_tool("execute", {"code": "1"})).structured_content["program"] == "/sample.exe"
             stand_in.stop()
             lock.release()
             started = time.monotonic()

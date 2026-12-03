@@ -32,7 +32,7 @@ On Linux also pass `DISPLAY` (and `XAUTHORITY`) in `env`.
 
 The process the client starts is a small relay. It looks for a Ghidra GUI already running for that project and, if there is none, starts one detached from the client. Then it forwards MCP messages to it. Consequences:
 
-- **The GUI outlives the client.** It holds the user's unsaved work, so only the user ends it, by exiting Ghidra. When a client disconnects, nothing closes.
+- **The GUI outlives the client.** It holds the user's unsaved work, so only the user ends it, by exiting Ghidra. When a client disconnects, no tab closes and nothing is saved. A relay that ends only gives back that client's variables and its bindings to the programs it opened.
 - **Several clients share one GUI.** A second relay for the same project attaches to the running one.
 - **Nothing restarts by itself.** After Ghidra exits, a relay answers `RUNTIME_UNAVAILABLE`; start a new session to open the GUI again.
 
@@ -60,10 +60,12 @@ If the user closes a tab, calls for that program answer `PROGRAM_NOT_OPEN`; `ope
 In Ghidra a transaction belongs to the program, not to a thread: an edit the user makes while another transaction is open joins it, and rolling that transaction back takes the user's edit with it. The GUI backend therefore keeps the AI's transactions short and puts them where they cannot overlap the user's:
 
 - A `db` write, and the whole of a `db.write(description, fn)`, waits until no transaction is open on the program (up to 30 s, then `PROGRAM_BUSY`) and runs on Ghidra's Swing thread as one transaction named `Mecha: …`.
+- It waits the same way while Ghidra saves the program and while a save prompt is up (closing a changed tab, Save As, exit). If the prompt stays unanswered, the call answers `PROGRAM_BUSY` with the titles of the dialogs Ghidra shows. Ghidra holds a lock on the program during that time, and a write started under it would freeze Ghidra. `db.save()` and `db.undo()` are treated the same.
 - Because it runs on the Swing thread, **the GUI is frozen while `fn` runs**. Keep it to the edits themselves; decompile and compute before. `db.decompile` inside a write is refused, and so are `db.save` and `db.gui.show`.
 - `db.undo()` undoes only steps named `Mecha: …`. If the user's edit is on top of the undo history, it answers `UNDO_REFUSED` instead of undoing the user's work.
 - If another thread joined the transaction and aborted it, the call answers `TRANSACTION_NOT_COMMITTED` rather than reporting success.
 - The call's timeout also stops code inside a write section, and the section is rolled back.
+- A raw `program.startTransaction()` that is never ended makes later writes wait, and the user's edits join it. A transaction that appears during a call and is still open at its end is reported in the result's `open_transaction`. It may be the user's command or auto-analysis, so the server never ends it for you: end your own with `program.endTransaction(id, True)`. `db.write` cannot leak one.
 
 Known limits: background work in Ghidra (auto-analysis, for instance) can still join a transaction — this is detected and reported, not prevented. A write blocked in a Java call that ignores cancellation freezes the GUI until it returns. `modified` in a result is also true when only the user edited during the call.
 
