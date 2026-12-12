@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from mecha_ghidra.api.functions import compile_pattern
 from mecha_ghidra.api.models import Data, DataType
-from mecha_ghidra.api.refs import Ref, address_to_int, is_java, to_address
+from mecha_ghidra.api.refs import Ref, address_to_int, check_write_address, is_java, to_address
 from mecha_ghidra.errors import MechaError
 
 if TYPE_CHECKING:
@@ -67,6 +67,37 @@ def data_model(raw: Any) -> Data:
     )
 
 
+def _base_name(text: str) -> str:
+    """Ignore pointer and array modifiers inside C++ template arguments."""
+    depth = 0
+    for index, char in enumerate(text):
+        if char == "<":
+            depth += 1
+        elif char == ">":
+            depth -= 1
+        elif depth == 0 and char in "*[{":
+            return text[:index].rstrip()
+    return text
+
+
+def _exact_type(manager: Any, name: str) -> Any:
+    from java.util import ArrayList
+
+    # Ghidra groups T, T.conflict and T.conflict1 in the same search results.
+    matches = ArrayList()
+    manager.findDataTypes(name, matches)
+    exact = [raw for raw in matches if str(raw.getName()) == name]
+    if len(exact) > 1:
+        paths = sorted(str(raw.getPathName()) for raw in exact)
+        raise MechaError(
+            "AMBIGUOUS_TYPE",
+            f"multiple data types named {name!r}",
+            hint="Use a full type path such as " + paths[0] + ".",
+            details={"candidates": paths},
+        )
+    return exact[0] if exact else None
+
+
 class Types:
     """The program's data types."""
 
@@ -77,12 +108,38 @@ class Types:
         return self._db._context.program.getDataTypeManager()
 
     def _parse_type(self, c_type: str) -> Any:
+        from ghidra.program.database.data import DataTypeUtilities
+        from ghidra.program.model.data import CategoryPath
         from ghidra.util.data import DataTypeParser
 
         manager = self._manager()
-        parser = DataTypeParser(manager, manager, None, DataTypeParser.AllowedDataTypes.ALL)
+        # Only let the parser search the built-in archive. Searching the program
+        # through the parser would reintroduce conflict-insensitive matching.
+        parser = DataTypeParser(None, manager, None, DataTypeParser.AllowedDataTypes.ALL)
         try:
-            return parser.parse(c_type.strip())
+            text = c_type.strip()
+            if text.startswith("/"):
+                raw = manager.getDataType(text)
+                if raw is not None:
+                    return raw
+                path = CategoryPath(text)
+                text = str(path.getName())
+                raw = manager.getDataType(path.getParent(), _base_name(text))
+                if raw is None:
+                    raise ValueError("no such type in the requested category")
+            else:
+                base = _base_name(text)
+                raw = _exact_type(manager, base)
+                if raw is None:
+                    primitive = DataTypeUtilities.getCPrimitiveDataType(base)
+                    if primitive is None:
+                        # A category forces exact lookup for built-ins like byte.
+                        return parser.parse(text, CategoryPath.ROOT)
+                    raw = primitive.clone(manager)
+                    text = str(raw.getName()) + text[len(base) :]
+            return raw if text == str(raw.getName()) else parser.parse(text, raw)
+        except MechaError:
+            raise
         except Exception as exc:
             near = (
                 [model.name for model in self.find(c_type.strip(" *[]0123456789"), limit=5)] if c_type.strip() else []
@@ -99,20 +156,13 @@ class Types:
             ) from exc
 
     def get(self, name: str) -> DataType | None:
-        """The type called ``name`` (a plain name, a ``/category/path`` or C text like ``char *``), or None."""
-        manager = self._manager()
-        raw = manager.getDataType(name) if name.startswith("/") else None
-        if raw is None:
-            from java.util import ArrayList
-
-            matches = ArrayList()
-            manager.findDataTypes(name, matches)
-            raw = matches.get(0) if matches.size() else None
-        if raw is None:
-            try:
-                raw = self._parse_type(name)
-            except MechaError:
+        """Look up a name, /category/path or C type. Missing types return None, ambiguous names need a path."""
+        try:
+            raw = self._parse_type(name)
+        except MechaError as exc:
+            if exc.code == "TYPE_NOT_FOUND":
                 return None
+            raise
         return data_type_model(raw)
 
     def find(self, pattern: str, *, limit: int | None = None) -> list[DataType]:
@@ -162,6 +212,7 @@ class Types:
         data_type = self._parse_type(c_type)
 
         def create() -> Data:
+            check_write_address(program, ref, address)
             mode = DataUtilities.ClearDataMode.CLEAR_ALL_CONFLICT_DATA
             return data_model(DataUtilities.createData(program, address, data_type, -1, mode))
 

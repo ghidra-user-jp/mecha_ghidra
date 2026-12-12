@@ -9,11 +9,13 @@ Neither changes the program, saves, starts analysis or rebinds anything.
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Callable
 
 from mecha_ghidra.errors import PROGRAM_NOT_OPEN, MechaError
-from mecha_ghidra.gui.edt import is_edt_busy, modal_dialog_titles, post_to_edt, run_on_edt
-from mecha_ghidra.gui.readiness import POLL_SECONDS, running_program_tools
+from mecha_ghidra.gui.edt import GUI_BUSY, is_edt_busy, modal_dialog_titles, post_to_edt, run_on_edt
+from mecha_ghidra.gui.readiness import POLL_SECONDS, PostedWork, running_program_tools
+from mecha_ghidra.gui.write import check_cancelled
+from mecha_ghidra.runtime.backend import CancelProbe
 from mecha_ghidra.runtime.serialize import format_address
 
 # How long show waits for the GUI to show what it asked for.
@@ -141,10 +143,11 @@ def _view(tool: Any, program: Any) -> dict[str, Any]:
     }
 
 
-def show_program(project: Any, program: Any, address: Any) -> dict[str, Any]:
+def show_program(
+    program: Any, address: Any, *, require_tool: Callable[[], Any], cancel: CancelProbe | None
+) -> dict[str, Any]:
     """Make ``program`` the current tab of the tool that shows it and move its listing to ``address``."""
-    from mecha_ghidra.gui.backend import tool_showing
-
+    tool = require_tool()
     path = _path(program)
     if not bool(program.getMemory().contains(address)):
         raise MechaError(
@@ -152,44 +155,70 @@ def show_program(project: Any, program: Any, address: Any) -> dict[str, Any]:
             f"{address} is not in the memory of {path}: the listing cannot show it",
             hint="db.segments lists the address ranges the listing covers.",
         )
-    tool = tool_showing(project, program)
-    if tool is None:
-        raise MechaError(
-            PROGRAM_NOT_OPEN, f"{path} has no tab in Ghidra any more", hint="Call open_program to open it again."
-        )
-    manager = _manager(tool)
-    moved: dict[str, Any] = {}
+    work = PostedWork()
+    errors: list[BaseException] = []
+
+    def expired() -> MechaError:
+        return MechaError(GUI_BUSY, "The GUI did not start navigation in time. Nothing was moved.")
+
+    def check_target() -> None:
+        if require_tool() != tool:
+            raise MechaError(PROGRAM_NOT_OPEN, f"{path} is no longer open in this tool")
+        check_cancelled(cancel)
 
     def select_and_move() -> None:
+        if not work.begin():
+            return
         try:
+            check_target()
+            if time.monotonic() >= deadline:
+                raise expired()
             from ghidra.app.services import GoToService
 
-            manager.setCurrentProgram(program)
+            _manager(tool).setCurrentProgram(program)
+            # Selecting the tab can wait at a modal auto-analysis prompt.
+            check_target()
             go_to = tool.getService(GoToService)
             if go_to is not None:
-                moved["went"] = bool(go_to.goTo(address, program))
+                go_to.goTo(address, program)
             tool.toFront()
+        except BaseException as exc:
+            errors.append(exc)
         finally:
-            moved["done"] = True
+            work.end()
 
     # The listing puts the cursor on the start of the code unit that holds the address.
     unit = program.getListing().getCodeUnitContaining(address)
     wanted = {str(address), str(address if unit is None else unit.getMinAddress())}
-    post_to_edt(select_and_move, label=f"showing {path} in the Ghidra GUI")
     deadline = time.monotonic() + SHOW_CONFIRM_SECONDS
+    post_to_edt(select_and_move, label=f"showing {path} in the Ghidra GUI")
     view: dict[str, Any] | None = None
-    while True:
-        finished = "done" in moved  # read before looking at the view
-        try:
-            view = run_on_edt(lambda: _view(tool, program))
-        except MechaError as exc:
-            if not is_edt_busy(exc):
-                raise
-            view = None  # the Swing thread did not get to the look: nothing confirmed yet
-        navigated = view is not None and view["shown"] and str(view["address"]) in wanted
-        if (finished and navigated) or time.monotonic() >= deadline:
-            break
-        time.sleep(POLL_SECONDS)
+    navigated = False
+    finished = False
+    try:
+        while True:
+            check_cancelled(cancel)
+            if errors:
+                raise errors[0]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if work.abandon():
+                    raise expired()
+                break
+            if work.started:
+                finished = work.done  # read before looking at the view
+                try:
+                    view = run_on_edt(lambda: _view(tool, program), start_timeout=min(0.25, remaining))
+                except MechaError as exc:
+                    if not is_edt_busy(exc):
+                        raise
+                    view = None
+                navigated = view is not None and view["shown"] and str(view["address"]) in wanted
+                if finished and navigated:
+                    break
+            time.sleep(min(POLL_SECONDS, remaining))
+    finally:
+        work.abandon()
     # Still pending: a dialog opened by selecting the program (the analysis prompt) waits for the
     # user and the move follows once it is answered.  That is unconfirmed (None), not failed.
     pending = not finished or view is None

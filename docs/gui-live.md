@@ -53,21 +53,26 @@ The relay finds the running GUI through a record in a per-user directory (`~/Lib
 
 `db.gui.context()` tells what the user is looking at: the active tool, its program, the cursor address and function, the selection, the titles of open dialogs, and whether that program is the one this call works on. `db.gui.show(ref)` moves the user's listing to a function or address. The AI's program does not follow the user's tab or cursor on its own.
 
-If the user closes a tab, calls for that program answer `PROGRAM_NOT_OPEN`; `open_program` opens it again. If the user closes the project, calls answer `PROJECT_CLOSED`.
+When a local file matches multiple project programs by SHA-256, `open_program` returns `AMBIGUOUS_IMPORT` and up to ten candidate paths. Open the intended copy by its exact project path.
+
+Closing the last tab showing a program or using Save As to switch files invalidates the old path. Calls for it return `PROGRAM_NOT_OPEN`. Queued saves, edits, undo operations and navigation recheck the project, tab and original file just before starting. Choosing Don’t Save prevents a queued save from writing the discarded changes even if you reopen the file immediately. Returning to the same path with a second Save As leaves the old session invalid. Call `open_program` with the intended path to continue.
+
+After you close the project, `list_programs` and `open_program` return `PROJECT_CLOSED`. An `execute` call targeting a previously open program returns `PROGRAM_NOT_OPEN`.
 
 ## Writes next to a person
 
-In Ghidra a transaction belongs to the program, not to a thread: an edit the user makes while another transaction is open joins it, and rolling that transaction back takes the user's edit with it. The GUI backend therefore keeps the AI's transactions short and puts them where they cannot overlap the user's:
+Ghidra shares transactions across threads. An edit made while a transaction is open joins that transaction. Rolling it back also discards the edit. The GUI backend takes the following precautions.
 
 - A `db` write, and the whole of a `db.write(description, fn)`, waits until no transaction is open on the program (up to 30 s, then `PROGRAM_BUSY`) and runs on Ghidra's Swing thread as one transaction named `Mecha: …`.
 - It waits the same way while Ghidra saves the program and while a save prompt is up (closing a changed tab, Save As, exit). If the prompt stays unanswered, the call answers `PROGRAM_BUSY` with the titles of the dialogs Ghidra shows. Ghidra holds a lock on the program during that time, and a write started under it would freeze Ghidra. `db.save()` and `db.undo()` are treated the same.
 - Because it runs on the Swing thread, **the GUI is frozen while `fn` runs**. Keep it to the edits themselves; decompile and compute before. `db.decompile` inside a write is refused, and so are `db.save` and `db.gui.show`.
 - `db.undo()` undoes only steps named `Mecha: …`. If the user's edit is on top of the undo history, it answers `UNDO_REFUSED` instead of undoing the user's work.
+- The server holds Ghidra's transaction manager lock while checking for an idle program and starting a transaction, and while checking and undoing each step. Before saving, the server locks the idle program to prevent new edits until the save finishes. If Ghidra does not expose the required API or several domain objects share the transaction manager, writes, saves and Undo return `GUI_UNSUPPORTED`. Use Ghidra directly for these operations.
 - If another thread joined the transaction and aborted it, the call answers `TRANSACTION_NOT_COMMITTED` rather than reporting success.
 - The call's timeout also stops code inside a write section, and the section is rolled back.
 - A raw `program.startTransaction()` that is never ended makes later writes wait, and the user's edits join it. A transaction that appears during a call and is still open at its end is reported in the result's `open_transaction`. It may be the user's command or auto-analysis, so the server never ends it for you: end your own with `program.endTransaction(id, True)`. `db.write` cannot leak one.
 
-Known limits: background work in Ghidra (auto-analysis, for instance) can still join a transaction — this is detected and reported, not prevented. A write blocked in a Java call that ignores cancellation freezes the GUI until it returns. `modified` in a result is also true when only the user edited during the call.
+Ghidra background work such as auto-analysis can still join a transaction after it starts. A rollback then affects those changes too. A write blocked in a Java call that ignores cancellation freezes the GUI until it returns. `modified` in a result is also true when only the user edited during the call.
 
 ## Dialogs and prompts
 

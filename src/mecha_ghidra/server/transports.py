@@ -109,8 +109,9 @@ def build_http_app(
     when its own client has gone); ``on_release`` then frees that lease.
     """
     security = transport_security(host)
+    endpoint = normalize_http_path(path)
     app = server.streamable_http_app(
-        streamable_http_path=normalize_http_path(path),
+        streamable_http_path=endpoint,
         stateless_http=True,
         json_response=False,
         transport_security=security,
@@ -119,7 +120,9 @@ def build_http_app(
     guard = TransportSecurityMiddleware(security)
 
     async def with_lease(scope: Any, receive: Any, send: Any) -> None:
-        if scope["type"] != "http":
+        # A cookie scoped to /mcp is also sent to every child path. Only
+        # requests to the endpoint itself can acquire or release a lease.
+        if scope["type"] != "http" or scope.get("path") != endpoint:
             await app(scope, receive, send)
             return
         cookie = Request(scope).cookies.get("mecha_lease", "")
@@ -130,7 +133,17 @@ def build_http_app(
                 await refused(scope, receive, send)
                 return
             await on_release(cookie)
-            await send({"type": "http.response.start", "status": 204, "headers": [(b"content-length", b"0")]})
+            expired = f"mecha_lease=; Path={endpoint}; Max-Age=0; HttpOnly; SameSite=Strict"
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 204,
+                    "headers": [
+                        (b"content-length", b"0"),
+                        (b"set-cookie", expired.encode()),
+                    ],
+                }
+            )
             await send({"type": "http.response.body", "body": b""})
             return
         lease = cookie if valid else uuid.uuid4().hex
@@ -139,7 +152,7 @@ def build_http_app(
 
         async def send_with_cookie(message: Any) -> None:
             if not valid and message["type"] == "http.response.start":
-                value = f"mecha_lease={lease}; Path={normalize_http_path(path)}; HttpOnly; SameSite=Strict"
+                value = f"mecha_lease={lease}; Path={endpoint}; HttpOnly; SameSite=Strict"
                 message = {**message, "headers": [*message.get("headers", ()), (b"set-cookie", value.encode())]}
             await send(message)
 

@@ -72,7 +72,7 @@ class ExecuteInput(OperationInput):
         le=MAX_OUTPUT_CHARS_LIMIT,
         description=(
             "Size budget for the returned result (default 24000). A larger result is cut along its structure "
-            "and the full value stays in `_` for the next call."
+            "and kept in `_` for the next call. Iterators keep up to 200,000 items each."
         ),
     )
 
@@ -147,7 +147,9 @@ class JobInput(_Input):
     )
     offset: int = Field(default=0, ge=0, le=2**63 - 1, description="For history: start at this event (50 per page).")
     wait_seconds: float | None = Field(
-        default=None, ge=0, description="How long to wait for the result before answering 'running' again."
+        default=None,
+        ge=0,
+        description="Maximum wait including a receipt lookup. Cancellation can still be pending when this returns.",
     )
 
 
@@ -194,6 +196,8 @@ def _result_schema(properties: dict[str, Any]) -> dict[str, Any]:
 EXECUTION_SCHEMA = _result_schema(
     {
         "program": {"type": "string"},
+        "lease_id": {"type": "string"},
+        "lease_note": {"type": "string"},
         "result": {},
         "result_type": {"type": "string"},
         "truncated": {"type": "object"},
@@ -383,12 +387,12 @@ def build_tools(settings: Settings, capabilities: Capabilities) -> list[ToolDef]
         tool(
             "close_program",
             "Close a program",
-            close_description,
+            close_description + " Specify program and reuse the same operation_id when retrying a lost response.",
             CloseProgramInput,
             CLOSE_SCHEMA,
             read_only=False,
             destructive=not capabilities.gui,
-            idempotent=True,
+            idempotent=False,
             open_world=False,
         ),
         tool(

@@ -15,7 +15,7 @@ from mecha_ghidra.runtime.backend import OpenSpec
 from mecha_ghidra.runtime.startup import StartupGate
 from mecha_ghidra.server import app as app_module
 from mecha_ghidra.server.app import MechaServer
-from mecha_ghidra.server.transports import serve_http
+from mecha_ghidra.server.transports import build_http_app, serve_http
 from tests.fakes import FakeBackend
 
 pytestmark = pytest.mark.anyio
@@ -177,6 +177,28 @@ async def test_a_program_the_server_opened_itself_still_needs_the_lease_for_vari
     assert kept["result"] == 42 and "lease_note" not in kept
 
 
+async def test_lost_cookieless_execute_recovers_the_original_lease(http_server):
+    server = SERVERS[http_server]
+    assert server.workspace.start_open(OpenSpec(path="/bin/sample.exe")).done.wait(10)
+    operation = "recover-lease-001"
+    arguments = {"code": "x = 41\ndb.write('edit', lambda: 1)", "operation_id": operation}
+    first = await call_without_cookies(http_server, "execute", arguments)
+    retry = await call_without_cookies(http_server, "execute", arguments)
+    recovered = await call_without_cookies(http_server, "job", {"job_id": operation})
+    history = await call_without_cookies(http_server, "job", {"job_id": operation, "action": "history"})
+    for reply in (retry, recovered, history):
+        assert reply["status"] == "ok"
+        assert reply["lease_id"] == first["lease_id"] and "lease_id" in reply["lease_note"]
+    assert len(server.backend.undo_stack) == 1
+    assert "lease_id" not in server.operations.receipt(operation)
+    lease = {"lease_id": recovered["lease_id"]}
+    kept = await call_without_cookies(http_server, "execute", {"code": "x + 1", **lease})
+    assert kept["result"] == 42 and "lease_note" not in kept
+    closed = await call_without_cookies(http_server, "close_program", lease)
+    assert closed["closed"] == "/sample.exe"
+    assert not (await call_without_cookies(http_server, "list_programs", lease))["programs"]
+
+
 async def test_a_client_that_keeps_the_cookie_needs_no_note(http_server):
     async with Client(http_server) as client:
         opened = await client.call_tool("open_program", {"path": "/bin/sample.exe"})
@@ -200,3 +222,66 @@ async def test_a_leaving_client_gives_its_lease_back_with_delete(http_server):
         assert (await http.delete(http_server)).status_code == 204
     held = await call_without_cookies(http_server, "execute", {"code": "kept", "lease_id": lease})
     assert held["error"]["type"] == "PROGRAM_NOT_OPEN", "the lease, its binding and its variables are gone"
+
+
+@pytest.mark.parametrize("path", ["/mcp", "/custom/api"])
+async def test_delete_on_a_child_path_keeps_the_lease_and_unsaved_changes(path):
+    gate = StartupGate()
+    gate.mark_ready()
+    server = MechaServer(Settings(autosave=False), FakeBackend(), gate)
+    app = build_http_app(server.server, host="127.0.0.1", path=path, token=None, on_release=server.release_lease)
+    try:
+        async with Client(server.server) as client:
+            opened = await client.call_tool("open_program", {"path": "/sample.exe"})
+            lease = opened.structured_content["lease_id"]
+            edited = await client.call_tool("execute", {"code": "kept = db.write('keep', lambda: 42)"})
+            assert edited.structured_content["unsaved"]
+            async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://127.0.0.1") as http:
+                http.cookies.set("mecha_lease", lease, path=path)
+                wrong = await http.delete(path + "/not-the-endpoint")
+                assert wrong.status_code == 404
+                assert "set-cookie" not in wrong.headers and http.cookies["mecha_lease"] == lease
+                result = await client.call_tool("execute", {"code": "kept"})
+                assert result.structured_content["result"] == 42 and result.structured_content["unsaved"]
+                assert (await http.delete(path)).status_code == 204
+                assert server.backend.files["/sample.exe"].closed
+    finally:
+        server.shutdown()
+
+
+async def test_delete_waits_only_for_the_departing_lease_generation(http_server):
+    """Reusing the same explicit ID before the original worker stops must be safe."""
+    import anyio
+
+    server = SERVERS[http_server]
+    workspace = server.workspace
+    entered, resume = threading.Event(), threading.Event()
+    async with httpx2.AsyncClient() as http:
+        await http.post(http_server, json=tool_call("open_program", {"path": "/a"}), headers=HEADERS)
+        lease = http.cookies["mecha_lease"]
+        old = workspace.client(lease)
+        a = workspace.resolve("/a", old)
+        a.namespaces.setdefault(old, {"__name__": "__mecha__"}).update(entered=entered, resume=resume)
+
+        async def blocked():
+            args = {"code": "entered.set()\nresume.wait(8)", "lease_id": lease}
+            result = await call_without_cookies(http_server, "execute", args)
+            assert result["status"] == "ok", result
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(blocked)
+            try:
+                assert await anyio.to_thread.run_sync(entered.wait, 5)
+                assert (await http.delete(http_server)).status_code == 204
+                assert "mecha_lease" not in http.cookies
+                new = await call_without_cookies(http_server, "open_program", {"path": "/b", "lease_id": lease})
+                assert new["program"] == "/b"
+                args = {"code": "db.write('new edit', lambda: None)", "lease_id": lease}
+                assert (await call_without_cookies(http_server, "execute", args))["unsaved"]
+            finally:
+                resume.set()
+        with anyio.fail_after(5):
+            while not a.closed or old in workspace._leases:
+                await anyio.sleep(0.02)
+        check = await call_without_cookies(http_server, "execute", {"code": "program.changed", "lease_id": lease})
+        assert check["program"] == "/b" and check["result"] is True, check

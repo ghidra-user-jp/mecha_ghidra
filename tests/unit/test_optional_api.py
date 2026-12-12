@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -20,7 +21,9 @@ from mecha_ghidra.api.shared import Shared
 from mecha_ghidra.config import BsimSettings, SharedProjectSettings
 from mecha_ghidra.docs.digest import NOTES, build_digest, optional_classes, public_members
 from mecha_ghidra.docs.index import SearchIndex
-from mecha_ghidra.runtime.backend import Capabilities
+from mecha_ghidra.errors import MechaError
+from mecha_ghidra.runtime.backend import Capabilities, OpenSpec
+from mecha_ghidra.runtime.headless import open_domain_program, shared_state
 from tests.fakes import FakeMonitor
 
 SHARED_METHODS = ("status", "add", "checkout", "checkin", "update", "undo_checkout")
@@ -157,6 +160,7 @@ class OpenProgram:
     def __init__(self, project_file: ProjectFile, read_only: bool):
         self._file = project_file
         self.read_only = read_only
+        self.loaded_version = project_file.latest if read_only else None
         self.closed = False
         self.changed = False
         self.analyzed = True
@@ -164,6 +168,9 @@ class OpenProgram:
 
     def getName(self):  # noqa: N802
         return self._file.name
+
+    def getDomainFile(self):  # noqa: N802
+        return self._file
 
     def isChanged(self):  # noqa: N802
         return self.changed
@@ -204,10 +211,26 @@ class ProjectFile:
         self.refreshed = 0
 
     # ---- the object graph Shared walks
+    def getPathname(self):  # noqa: N802
+        return "/" + self.name
+
+    def getFileID(self):  # noqa: N802
+        return None
+
+    def getMetadata(self):  # noqa: N802
+        return {"Executable SHA256": "source digest"}
+
     def getParent(self):  # noqa: N802
         return SimpleNamespace(
             getProjectData=lambda: SimpleNamespace(getRepository=lambda: self.repository, refresh=self._refresh),
-            getFiles=lambda: [SimpleNamespace(getName=lambda name=name: name) for name in self.names],
+            getFiles=lambda: [
+                SimpleNamespace(
+                    getName=lambda name=name: name,
+                    isVersioned=lambda name=name: self.versioned and name == self.name,
+                    getMetadata=self.getMetadata,
+                )
+                for name in self.names
+            ],
             getPathname=lambda: "/",
         )
 
@@ -222,8 +245,18 @@ class ProjectFile:
 
     def getDomainObject(self, consumer, upgrade, recover, monitor):  # noqa: N802
         assert consumer is self.consumer and monitor is not None
+        if self._in_use():
+            return self.views[-1]
         self.views.append(OpenProgram(self, read_only=self.versioned and not self.checked_out))
         return self.views[-1]
+
+    def getReadOnlyDomainObject(self, consumer, version, monitor):  # noqa: N802
+        assert consumer is self.consumer and monitor is not None
+        assert self.versioned and not self.checked_out and 1 <= version <= self.latest
+        view = OpenProgram(self, read_only=True)
+        view.loaded_version = version
+        self.views.append(view)
+        return view
 
     # ---- state
     def isVersioned(self):  # noqa: N802
@@ -322,7 +355,13 @@ class ProjectFile:
             raise JavaError("File not checked out")
         self.checked_out = self.exclusive = self.modified = False
         if keep:
-            self.names.append(self.name + ".keep")
+            base = self.name + ".keep"
+            candidate = base
+            count = 0
+            while candidate in self.names:
+                count += 1
+                candidate = f"{base}.{count}"
+            self.names.append(candidate)
 
 
 @pytest.fixture
@@ -409,18 +448,378 @@ def test_add_checkout_edit_checkin_update_undo(run, project_file):
 def test_checkin_that_gives_the_checkout_up_runs_on_the_closed_file(run, project_file):
     run("db.shared.add('v1')\ndb.shared.checkout(exclusive=True)\ndb.write('edit', lambda: 1)\ndb.save()")
     assert project_file.exclusive
-    status = run("db.shared.checkin('done', keep_checked_out=False)")["result"]
+    result = run("db.shared.checkin('done', keep_checked_out=False)")
+    status = result["result"]
     assert not status["checked_out"] and (status["version"], status["latest_version"]) == (2, 2)
+    assert "requested keep_checked_out=False, checked_out=False" in result["changes"][0]["example"]
     assert project_file.views[-1].read_only
 
 
-def test_read_only_view_follows_the_latest_version_by_reopening(run, project_file):
+def test_another_consumer_prevents_discard_and_checkout_release(run, session, project_file, monkeypatch):
+    run("db.shared.add('v1')\ndb.shared.checkout()\ndb.write('dirty', lambda: 1)")
+    held = session.handle.program
+    monkeypatch.setattr(held, "release", lambda consumer: None)
+
+    refused = run("db.shared.undo_checkout()")
+    assert code_of(refused) == "FILE_IN_USE"
+    assert refused["unsaved"] and not refused["modified"] and "changes" not in refused
+    assert session.handle.program is held and held.changed and project_file.checked_out
+
+    run("db.save()")
+    committed = run("db.shared.checkin('v2', keep_checked_out=False)")
+    state = committed["result"]
+    assert state["checked_out"] and state["version"] == 2 and not state["modified_since_checkout"]
+    assert "kept the checkout" in state["note"]
+    (change,) = committed["changes"]
+    assert change["kind"] == "checkin" and "version 2" in change["example"]
+    assert "requested keep_checked_out=False, checked_out=True" in change["example"]
+
+
+def test_checkin_records_the_version_when_checkout_state_is_unavailable(run, project_file, monkeypatch):
+    run("db.shared.add('v1')\ndb.shared.checkout()\ndb.write('edit', lambda: 1)\ndb.save()")
+    checkin = project_file.checkin
+
+    def unavailable():
+        raise JavaError("checkout unavailable")
+
+    def checkin_then_disconnect(*args):
+        checkin(*args)
+        monkeypatch.setattr(project_file, "isCheckedOut", unavailable)
+
+    monkeypatch.setattr(project_file, "checkin", checkin_then_disconnect)
+    result = run("db.shared.checkin('v2')")
+    assert code_of(result) == "SHARED_FAILED" and project_file.latest == 2
+    (change,) = result["changes"]
+    assert change["kind"] == "checkin" and "version 2" in change["example"]
+    assert "checked_out=unknown" in change["example"]
+
+
+def test_read_only_view_follows_the_latest_version_by_reopening(run, project_file, session):
     run("db.shared.add('v1')")
     project_file.latest = 2
     stale = run("db.shared.status()")["result"]
     assert (stale["version"], stale["latest_version"], stale["can_update"]) == (1, 2, True)
+    card = shared_state(project_file, view_version=session.handle.view_version)
+    assert card["version"] == stale["version"] and card["latest_version"] == stale["latest_version"]
+    assert shared_state(project_file)["version"] == 2  # project file listing
     views = len(project_file.views)
     assert run("db.shared.update()")["result"]["version"] == 2 and len(project_file.views) == views + 1
+    assert session.handle.view_version == 2
+
+
+def test_view_uses_the_requested_version_when_a_checkin_races_the_read(run, project_file, session, monkeypatch):
+    run("db.shared.add('v1')")
+    project_file.latest = 2
+    read = project_file.getReadOnlyDomainObject
+
+    def racing_read(consumer, version, monitor):
+        project_file.latest = 3
+        return read(consumer, version, monitor)
+
+    monkeypatch.setattr(project_file, "getReadOnlyDomainObject", racing_read)
+    state = run("db.shared.update()")["result"]
+    assert session.handle.program.loaded_version == session.handle.view_version == state["version"] == 2
+    assert state["latest_version"] == 3 and state["can_update"]
+    assert run("db.shared.update()")["result"]["version"] == session.handle.program.loaded_version == 3
+
+
+def test_a_missing_version_does_not_open_an_unpinned_copy(project_file):
+    project_file.versioned = True
+    project_file.latest = -1
+    with pytest.raises(MechaError, match="VERSION_UNAVAILABLE"):
+        open_domain_program(project_file, project_file.consumer, FakeMonitor())
+    assert len(project_file.views) == 1
+
+
+def cancel_after_call(session, target, name, code, monkeypatch):
+    """Cancel from another thread at a specific step in a shared operation."""
+    entered, resume = threading.Event(), threading.Event()
+    original = getattr(target, name)
+
+    def pause(*args):
+        value = original(*args)
+        entered.set()
+        assert resume.wait(5)
+        return value
+
+    monkeypatch.setattr(target, name, pause)
+    job = session.workspace.jobs.create("execute", session.key)
+    assert session.submit(job, session.execute(code, timeout=10, max_output_chars=1000), wait=5)
+    try:
+        assert entered.wait(5), job.result
+        assert job.cancel()
+    finally:
+        resume.set()
+    assert job.done.wait(5) and job.result["status"] == "cancelled", job.result
+    return job.result
+
+
+@pytest.mark.parametrize("step", ["_refresh", "unsaved", "release"])
+def test_undo_checkout_cancellation_boundary(step, run, session, project_file, monkeypatch):
+    run(
+        "db.shared.add('v1')\ndb.shared.checkout()\ndb.write('saved', lambda: 1)\ndb.save()\ndb.write('dirty', lambda: 2)"
+    )
+    program = session.handle.program
+    assert program.changed and project_file.modified
+    target = {"_refresh": session.shared, "unsaved": session.backend, "release": program}[step]
+    result = cancel_after_call(session, target, step, "db.shared.undo_checkout()", monkeypatch)
+    if step == "release":
+        assert program.closed and not project_file.checked_out and not project_file.modified
+        assert result["modified"] and not result["unsaved"] and result["changes"][0]["kind"] == "undo_checkout"
+        assert run("program.isClosed(), db.shared.status()['version']")["result"] == [False, 1]
+    else:
+        assert session.handle.program is program and not program.closed and program.changed
+        assert project_file.checked_out and project_file.modified
+        assert not result["modified"] and result["unsaved"]
+
+
+def test_cancel_after_checkout_granted_still_opens_the_writable_program(run, session, project_file, monkeypatch):
+    run("db.shared.add('v1')")
+    old = session.handle.program
+    result = cancel_after_call(session, project_file, "checkout", "db.shared.checkout(exclusive=True)", monkeypatch)
+    assert result["modified"] and result["changes"][0]["kind"] == "checkout"
+    assert "exclusive=True" in result["changes"][0]["example"]
+    assert project_file.checked_out and old.closed
+    assert not session.handle.program.read_only and session.handle.view_version is None
+    assert run("db.write('edit', lambda: 1)\ndb.save()")["status"] == "ok"
+
+
+def test_cancel_after_add_reports_the_created_version(session, project_file, monkeypatch):
+    result = cancel_after_call(session, project_file, "addToVersionControl", "db.shared.add('v1')", monkeypatch)
+    assert project_file.versioned and project_file.latest == 1 and result["modified"]
+    assert result["changes"][0]["kind"] == "add" and "version 1" in result["changes"][0]["example"]
+
+
+@pytest.mark.parametrize("keep", [True, False])
+def test_cancel_after_checkin_reports_only_the_committed_version(run, session, project_file, monkeypatch, keep):
+    run("db.shared.add('v1')\ndb.shared.checkout()\ndb.write('edit', lambda: 1)\ndb.save()")
+    checkin = project_file.checkin
+
+    def another_checkin(*args):
+        checkin(*args)
+        project_file.latest += 1  # another client checked in before our reopen
+
+    monkeypatch.setattr(project_file, "checkin", another_checkin)
+    code = f"db.shared.checkin('private comment', keep_checked_out={keep!r})"
+    result = cancel_after_call(session, project_file, "checkin", code, monkeypatch)
+    assert result["modified"] and not result["unsaved"] and project_file.latest == 3
+    assert project_file.checked_out == keep
+    (change,) = result["changes"]
+    assert change["kind"] == "checkin" and "version 2" in change["example"]
+    assert f"keep_checked_out={keep!r}" in change["example"] and "private comment" not in change["example"]
+
+
+def test_a_status_failure_does_not_hide_a_successful_checkin(run, session, project_file, monkeypatch):
+    run("db.shared.add('v1')\ndb.shared.checkout()\ndb.write('edit', lambda: 1)\ndb.save()")
+
+    def fail_status(_repository):
+        raise JavaError("status unavailable")
+
+    monkeypatch.setattr(session.shared, "_state", fail_status)
+    result = run("db.shared.checkin('v2')")
+    assert code_of(result) == "SHARED_FAILED" and project_file.latest == 2
+    assert result["modified"] and result["changes"][0]["kind"] == "checkin"
+    assert "version 2" in result["changes"][0]["example"]
+
+
+@pytest.mark.parametrize("checkout", [True, False])
+def test_cancel_after_update_reports_the_version_loaded(run, session, project_file, monkeypatch, checkout):
+    run("db.shared.add('v1')")
+    if checkout:
+        run("db.shared.checkout()")
+    project_file.latest = 2
+    step = "merge" if checkout else "getReadOnlyDomainObject"
+    result = cancel_after_call(session, project_file, step, "db.shared.update()", monkeypatch)
+    assert result["modified"] and not result["unsaved"]
+    assert result["changes"][0]["kind"] == "update" and "version 2" in result["changes"][0]["example"]
+    assert run("db.shared.status()")["result"]["version"] == 2
+    assert not run("db.shared.update()")["modified"]
+
+
+def test_discard_does_not_search_for_backups(run, project_file, monkeypatch):
+    run("db.shared.add('v1')\ndb.shared.checkout()")
+    folder = project_file.getParent()
+    folder.getFiles = lambda: pytest.fail("keep=False does not list the folder")
+    monkeypatch.setattr(project_file, "getParent", lambda: folder)
+    result = run("db.shared.undo_checkout(keep=False)")["result"]
+    assert not result["checked_out"] and "kept" not in result
+
+
+def test_keep_only_reports_a_new_local_copy_of_this_program(run, project_file, monkeypatch):
+    run("db.shared.add('v1')\ndb.shared.checkout()")
+    folder = project_file.getParent()
+    get_files = folder.getFiles
+    project_file.names.append("sample.exe.keep")
+    concurrent = []
+
+    def undo(keep):
+        actual_undo(keep)
+        for name, shared, digest in (
+            ("other.exe", False, "source digest"),
+            ("sample.exe.keep.txt", False, "source digest"),
+            ("sample.exe.keep.2", True, "source digest"),
+            ("sample.exe.keep.3", False, "different digest"),
+        ):
+            concurrent.append(
+                SimpleNamespace(
+                    getName=lambda name=name: name,
+                    isVersioned=lambda shared=shared: shared,
+                    getMetadata=lambda digest=digest: {"Executable SHA256": digest},
+                )
+            )
+
+    actual_undo = project_file.undoCheckout
+    folder.getFiles = lambda: get_files() + concurrent
+    monkeypatch.setattr(project_file, "getParent", lambda: folder)
+    monkeypatch.setattr(project_file, "undoCheckout", undo)
+    assert run("db.shared.undo_checkout(keep=True)")["result"]["kept"] == ["/sample.exe.keep.1"]
+
+
+def test_keep_does_not_guess_between_indistinguishable_copies(run, project_file, monkeypatch):
+    run("db.shared.add('v1')\ndb.shared.checkout()")
+    actual_undo = project_file.undoCheckout
+
+    def undo(keep):
+        actual_undo(keep)
+        project_file.names.append("sample.exe.keep.1")
+
+    monkeypatch.setattr(project_file, "undoCheckout", undo)
+    result = run("db.shared.undo_checkout(keep=True)")["result"]
+    assert not result["checked_out"] and "kept" not in result and "could not be identified" in result["note"]
+
+
+def test_refused_undo_after_release_reports_only_the_lost_unsaved_edits(run, session, project_file, monkeypatch):
+    run("db.shared.add('v1')\ndb.shared.checkout()\ndb.write('dirty', lambda: 1)")
+    old = session.handle.program
+
+    def refuse(keep):
+        raise FileInUse("Checkout still in use")
+
+    monkeypatch.setattr(project_file, "undoCheckout", refuse)
+    result = cancel_after_call(session, old, "release", "db.shared.undo_checkout()", monkeypatch)
+    assert old.closed and project_file.checked_out and not session.handle.program.read_only
+    assert result["modified"] and not result["unsaved"]
+    assert [change["kind"] for change in result["changes"]] == ["discard"]
+
+
+def test_a_temporary_release_does_not_lose_the_session_or_its_leases(
+    workspace, session, project_file, monkeypatch, backend
+):
+    entered, resume = threading.Event(), threading.Event()
+    add = project_file.addToVersionControl
+
+    def pause_add(*args):
+        assert project_file.views[-1].closed
+        entered.set()
+        assert resume.wait(5)
+        add(*args)
+
+    def unsaved(handle):
+        assert not handle.program.closed
+        return handle.program.changed
+
+    monkeypatch.setattr(backend, "unsaved", unsaved)
+    monkeypatch.setattr(project_file, "addToVersionControl", pause_add)
+    key = session.key
+    assert workspace.resolve(key, "viewer") is session
+    assert workspace.resolve(key, "departing") is session
+    job = workspace.jobs.create("execute", key)
+    job.owner = "viewer"
+    execute = session.execute("token = 42\ndb.shared.add('v1')", timeout=10, max_output_chars=1000)
+    assert session.submit(job, execute, wait=5)
+    try:
+        assert entered.wait(5)
+        listing = workspace.list("viewer")
+        assert listing["current"] == key
+        (entry,) = listing["programs"]
+        assert entry["program"] == key and entry["busy_with"]["kind"] == "execute"
+        assert "error" not in entry and "unsaved" not in entry
+        assert workspace.resolve(key, "viewer") is session
+        assert workspace.close(key, False, "departing")["released"]
+        again = workspace.start_open(OpenSpec(path=key))
+        assert again.done.wait(2) and again.result["already_open"] and again.result["busy_with"]
+    finally:
+        resume.set()
+    assert job.done.wait(5) and job.result["status"] == "ok"
+    assert workspace.resolve(key, "viewer") is session
+    after = workspace.jobs.create("execute", key)
+    after.owner = "viewer"
+    read = session.execute("token, program is currentProgram, program.isClosed()", timeout=5, max_output_chars=1000)
+    assert session.submit(after, read, wait=5)
+    assert after.done.wait(5) and after.result["result"] == [42, True, False]
+    workspace.close(key, False, "viewer")
+    assert [view.closed for view in project_file.views] == [True, True]
+
+
+@pytest.mark.parametrize("changed", ["project", "view", "both"])
+def test_replacement_during_reopen_releases_the_new_consumer_and_invalidates_leases(
+    workspace, session, project_file, monkeypatch, run, changed
+):
+    monkeypatch.setattr(project_file, "getFileID", lambda: "original")
+    assert run("db.shared.add('v1')")["status"] == "ok"
+    project_file.latest = 2
+    old = session.handle.program
+    waiting = workspace.select(session.key, "waiting")
+    read = project_file.getReadOnlyDomainObject
+
+    def replace(*args):
+        assert old.closed
+        view = read(*args)
+        # The project's file resolves the path afresh. The read-only proxy
+        # carries the ID at the moment Ghidra acquired it.
+        identity = "original" if changed == "project" else "replacement"
+        proxy = SimpleNamespace(getPathname=project_file.getPathname, getFileID=lambda: identity)
+        monkeypatch.setattr(view, "getDomainFile", lambda: proxy)
+        if changed != "view":
+            monkeypatch.setattr(project_file, "getFileID", lambda: "replacement")
+        return view
+
+    monkeypatch.setattr(project_file, "getReadOnlyDomainObject", replace)
+    result = run("db.shared.update()\ndb.shared.checkout()")
+    assert code_of(result) == "PROGRAM_CHANGED"
+    assert not result.get("changes") and not project_file.checked_out
+    assert session.handle.program is old and session.closed and all(view.closed for view in project_file.views)
+    assert session.key not in workspace.visible_keys("waiting")
+    with pytest.raises(MechaError, match="PROGRAM_NOT_OPEN"):
+        workspace.validate(waiting)
+
+
+def test_replacement_after_checkin_preserves_the_committed_change(run, project_file, session, monkeypatch):
+    monkeypatch.setattr(project_file, "getFileID", lambda: "original")
+    setup = run("db.shared.add('v1')\ndb.shared.checkout()\ndb.write('edit', lambda: 1)\ndb.save()")
+    assert setup["status"] == "ok"
+    checkin = project_file.checkin
+
+    def checkin_then_replace(*args):
+        checkin(*args)
+        monkeypatch.setattr(project_file, "getFileID", lambda: "replacement")
+
+    monkeypatch.setattr(project_file, "checkin", checkin_then_replace)
+    result = run("db.shared.checkin('v2', keep_checked_out=False)\ndb.shared.checkout()")
+    assert code_of(result) == "PROGRAM_CHANGED" and session.closed
+    assert result["modified"] and [change["kind"] for change in result["changes"]] == ["checkin"]
+    assert project_file.comments == ["v1", "v2"] and not project_file.checked_out
+    assert all(view.closed for view in project_file.views)
+
+
+def test_a_failed_reopen_invalidates_a_waiting_execution(workspace, session, project_file, monkeypatch, run):
+    binding = workspace.select(session.key, "waiting")
+
+    def failed_reopen(*args):
+        workspace.validate(binding)  # temporary release looks open until the reopen fails
+        raise JavaError("Cannot reopen")
+
+    monkeypatch.setattr(project_file, "getReadOnlyDomainObject", failed_reopen)
+    result = run("db.shared.add('v1')")
+    assert code_of(result) == "REOPEN_FAILED"
+    assert result["modified"] and result["changes"][0]["kind"] == "add"
+    assert project_file.views[-1].closed
+    assert session.closed and session.key not in workspace.visible_keys("waiting")
+    job = workspace.jobs.create("execute", session.key)
+    job.owner = "waiting"
+    with pytest.raises(MechaError, match="PROGRAM_NOT_OPEN"):
+        workspace.submit_owned(binding, job, session.execute("program.isClosed()", timeout=5, max_output_chars=1000))
+    assert not workspace.list()["programs"]
 
 
 def test_mutating_calls_are_refused_in_read_only_mode_and_in_the_gui(run, session, project_file, monkeypatch):

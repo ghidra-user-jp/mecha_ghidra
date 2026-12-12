@@ -15,5 +15,5 @@ found = {}
 for name, pattern in signatures.items():
     hits = db.search_bytes(pattern, limit=5)
     if hits:
-        found[name] = [(hex(a), sorted({x.function for x in db.xrefs_to(a) if x.function})) for a in hits]
+        found[name] = [(db.address(a), sorted({x.function for x in db.xrefs_to(a) if x.function})) for a in hits]
 found or "no known constants found"

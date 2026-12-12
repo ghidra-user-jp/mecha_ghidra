@@ -13,12 +13,15 @@ Compliance rules kept from v1:
 
 from __future__ import annotations
 
+import asyncio
 import importlib.metadata
 import logging
 import threading
 import time
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any
 
 import anyio
@@ -41,11 +44,18 @@ from pydantic import ValidationError
 from mecha_ghidra.config import Settings
 from mecha_ghidra.docs.digest import build_digest
 from mecha_ghidra.docs.index import SearchIndex, recipe_sources, split_recipe
-from mecha_ghidra.errors import BUSY, GUI_UNSUPPORTED, PROGRAM_NOT_OPEN, ExecutionInterrupted, MechaError
+from mecha_ghidra.errors import (
+    BUSY,
+    GUI_UNSUPPORTED,
+    PROGRAM_NOT_OPEN,
+    STARTUP_PENDING,
+    ExecutionInterrupted,
+    MechaError,
+)
 from mecha_ghidra.runtime.backend import Backend, OpenSpec
-from mecha_ghidra.runtime.jobs import Job, JobRegistry
+from mecha_ghidra.runtime.jobs import ClientLease, Job, JobRegistry
 from mecha_ghidra.runtime.operations import OperationLog
-from mecha_ghidra.runtime.session import Workspace
+from mecha_ghidra.runtime.session import ProgramBinding, Workspace
 from mecha_ghidra.runtime.startup import StartupGate
 from mecha_ghidra.server.envelope import error_envelope, to_call_result
 from mecha_ghidra.server.tools import INSTRUCTIONS, ToolDef, build_tools
@@ -60,6 +70,8 @@ PROGRESS_INTERVAL_SECONDS = 2.0
 CANCEL_SETTLE_SECONDS = 10.0
 ADMISSION_POLL_SECONDS = 0.05
 STARTUP_WAIT_SECONDS = 30.0
+MAX_ACTIVE_LISTINGS = 4
+MAX_ACTIVE_VALIDATIONS = 4
 # For a call that named no lease over HTTP: neither a cookie nor lease_id.  Claude Code and Codex keep
 # no cookies, so without lease_id every call of theirs is a client of its own.
 _KEEP_LEASE_NOTE = (
@@ -80,6 +92,20 @@ def package_version() -> str:
         return "0.0.0"
 
 
+def _busy(message: str) -> dict[str, Any]:
+    return {"status": "busy", "error": {"type": BUSY, "message": message}}
+
+
+@dataclass(eq=False)
+class _Admission:
+    """Per-call state until a reservation is confirmed or rejected."""
+
+    kind: str
+    arguments: dict[str, Any]
+    binding: ProgramBinding | Exception | None = None
+    cancelled: bool = False
+
+
 class MechaServer:
     """Application state plus the handlers registered with the SDK server."""
 
@@ -90,6 +116,12 @@ class MechaServer:
         directory = getattr(backend, "project_dir", settings.project_location)
         project_name = getattr(backend, "project_name", settings.project_name)
         self.operations = OperationLog(directory / f".{project_name}.mecha-operations.sqlite3" if directory else None)
+        # MCP handlers share a single SQLite connection. Keep its queue separate from both the
+        # event loop and the worker threads waiting for jobs. Program workers still log directly.
+        self._journal = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mecha-journal")
+        self._admissions: dict[str, list[_Admission]] = {}
+        self._listing_slots = threading.BoundedSemaphore(MAX_ACTIVE_LISTINGS)
+        self._validation_slots = threading.BoundedSemaphore(MAX_ACTIVE_VALIDATIONS)
         self.jobs = JobRegistry(self.operations)
         self.workspace = Workspace(backend, settings, self.jobs)
         self.index = SearchIndex(settings.features(), settings.ghidra_path)
@@ -128,8 +160,8 @@ class MechaServer:
         finally:
             await anyio.to_thread.run_sync(self.workspace.release_client, owner)
 
-    def _owner(self, context: Any, arguments: Any) -> str:
-        return arguments.lease_id or http_lease.get() or context.lifespan_context
+    def _owner(self, context: Any, arguments: Any) -> ClientLease:
+        return self.workspace.client(arguments.lease_id or http_lease.get() or context.lifespan_context)
 
     @staticmethod
     def _named_no_lease(arguments: Any) -> bool:
@@ -173,38 +205,52 @@ class MechaServer:
             return to_call_result(name, result, self._validators[name])
         started = time.monotonic()
         job = None
+        admission = _Admission(name, arguments.model_dump())
         try:
             if name in ("execute", "open_program", "close_program"):
                 owner = self._owner(context, arguments)
-                job, previous = self.jobs.accept(name, arguments.model_dump(), owner)
+                # With --open the first execute may be the only way to learn this lease. Retain
+                # that fact with the job so a lost HTTP response can be recovered without a cookie.
+                note = _KEEP_LEASE_NOTE if name != "close_program" and self._named_no_lease(arguments) else None
+                job, previous = await self._accept(admission, owner, note, started)
                 if previous is not None:
                     return to_call_result(name, previous, self._validators[name])
-            if tool.needs_ghidra:
-                wait = min(STARTUP_WAIT_SECONDS, self._deadline() or STARTUP_WAIT_SECONDS)
-                await anyio.to_thread.run_sync(self.gate.wait, wait, abandon_on_cancel=True)
-            if job:
+            if tool.needs_ghidra and not self.gate.ready:
+                remaining = self._remaining(started)
+                wait = STARTUP_WAIT_SECONDS if remaining is None else min(STARTUP_WAIT_SECONDS, remaining)
+                with anyio.move_on_after(wait) as startup:
+                    await anyio.to_thread.run_sync(self.gate.wait, wait, abandon_on_cancel=True)
+                if startup.cancel_called:
+                    self.gate.wait(0)
+            if job and job.cancel_requested:
+                result = {"status": "cancelled"}
+            elif isinstance(admission.binding, Exception):
+                raise admission.binding
+            elif admission.binding is not None:
+                result = await self._handlers[name](context, arguments, started, job, admission.binding)
+            elif job:
                 result = await self._handlers[name](context, arguments, started, job)
-                result = dict(result, operation_id=job.id)
-                if name == "open_program":
-                    result["lease_id"] = job.owner
-                if name != "close_program" and self._named_no_lease(arguments):
-                    # Also for an execute against a program the server opened itself (--open): the
-                    # call worked, but its variables are under a lease the client never heard of.
-                    result["lease_id"] = job.owner
-                    result["lease_note"] = _KEEP_LEASE_NOTE
             else:
                 result = await self._handlers[name](context, arguments, started)
         except MechaError as exc:
             result = error_envelope(self._explained(exc, self._named_no_lease(arguments)))
         except anyio.get_cancelled_exc_class():
             if job is not None and not job.dispatched.is_set():
-                job.finish({"status": "cancelled", "note": "Cancelled before dispatch."})
+                self._journal.submit(job.finish, {"status": "cancelled", "note": "Cancelled before dispatch."})
             raise
         except Exception as exc:
             logger.exception("%s failed", name)
             result = error_envelope(exc)
-        if job and result.get("status") == "error" and not job.done.is_set():
-            job.finish(result)
+        if job:
+            if not job.done.is_set() and (not job.dispatched.is_set() or result.get("status") == "error"):
+                # An undispatched job has no program worker to record its outcome. Once submitted
+                # this write must run even if the reply deadline expires or the client disconnects.
+                result.setdefault("job_id", job.id)
+                pending = self._journal.submit(job.finish, dict(result))
+                with anyio.move_on_after(self._remaining(started)):
+                    await asyncio.shield(asyncio.wrap_future(pending))
+                    result = job.result or result
+            result = job.reply(result)
         result.setdefault("elapsed_ms", int((time.monotonic() - started) * 1000))
         return to_call_result(name, result, self._validators[name])
 
@@ -261,29 +307,119 @@ class MechaServer:
         """Seconds a call may take before it must answer; None when deferral is off."""
         return self.settings.reply_deadline if self.settings.reply_deadline > 0 else None
 
-    def _remaining(self, started: float) -> float | None:
+    def _remaining(self, started: float, limit: float | None = None) -> float | None:
         deadline = self._deadline()
+        if limit is not None:
+            deadline = limit if deadline is None else min(limit, deadline)
         return None if deadline is None else max(0.0, deadline - (time.monotonic() - started))
+
+    async def _accept(
+        self,
+        admission: _Admission,
+        owner: ClientLease,
+        note: str | None,
+        started: float,
+    ) -> tuple[Job | None, dict[str, Any] | None]:
+        name, arguments = admission.kind, admission.arguments
+        if (previous := self.jobs.replay(name, arguments)) is not None:
+            return None, previous
+
+        def pin(job: Job) -> None:
+            # Only a new reservation selects a target. Pin its lease token before publishing the
+            # job, so a later open cannot redirect an implicit execute or close while we resume.
+            if name in ("execute", "close_program") and not admission.cancelled:
+                starting = not self.gate.ready
+                program = arguments["program"]
+                # The startup thread may still be scheduling --open requests.
+                # A short name cannot identify its target until all are known.
+                if starting and self.settings.open_paths and program and "/" not in program and "\\" not in program:
+                    if name == "close_program":
+                        admission.binding = MechaError(
+                            STARTUP_PENDING, "Wait for startup or specify the full project path."
+                        )
+                    return
+                try:
+                    admission.binding = self.workspace.select(program, owner)
+                    job.program = admission.binding.session.key
+                except Exception as exc:
+                    # An execute arriving before Ghidra starts can have no target yet.
+                    # Wait for --open, but never replace a target that was already pinned.
+                    if (
+                        name == "execute"
+                        and isinstance(exc, MechaError)
+                        and exc.code == PROGRAM_NOT_OPEN
+                        and (starting or self._preopening())
+                    ):
+                        return
+                    # Publish the error as the new job's outcome, including on a retry.
+                    admission.binding = exc
+
+        pending = self._journal.submit(self.jobs.accept, name, arguments, owner, lease_note=note, on_reserved=pin)
+        reservation = asyncio.wrap_future(pending)
+        operation_id = arguments["operation_id"]
+        if operation_id:
+            waiting = self._admissions.setdefault(operation_id, [])
+            # A cancel by ID includes retries arriving while the first INSERT is still queued.
+            admission.cancelled = bool(waiting and waiting[0].cancelled)
+            waiting.append(admission)
+        try:
+            with anyio.move_on_after(self._remaining(started)):
+                # Decide below whether to drop a queued reservation. A deadline must not
+                # erase a cancellation and allow the next request to take over the ID.
+                job, previous = await asyncio.shield(reservation)
+                if job is not None and admission.cancelled:
+                    job.cancel()
+                return job, previous
+        except anyio.get_cancelled_exc_class():
+            self._abandon_reservation(pending, admission, {"status": "cancelled", "note": "Cancelled before dispatch."})
+            raise
+        finally:
+            if operation_id:
+                waiting.remove(admission)
+                if not waiting:
+                    del self._admissions[operation_id]
+            # A late conflict or I/O failure can arrive after the waiter has gone away.
+            if not reservation.done():
+                reservation.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        result = _busy("The operation journal is busy. This request did not dispatch any work.")
+        if operation_id:
+            result["operation_id"] = operation_id
+            result["hint"] = "Check this operation ID with job before issuing another request."
+        self._abandon_reservation(pending, admission, result)
+        return None, result
+
+    def _abandon_reservation(self, pending: Future, admission: _Admission, result: dict[str, Any]) -> None:
+        # Keep an explicitly cancelled ID in queue order, even if the INSERT has not begun.
+        # Otherwise the request can simply leave the queue if it hasn't reserved anything.
+        cancel_by_id = admission.cancelled
+        admission.cancelled = True
+        if not cancel_by_id and pending.cancel():
+            return
+
+        # A running INSERT cannot be cancelled. Only a new reservation needs closing.
+        def settle() -> None:
+            if pending.exception() is None:
+                job, _previous = pending.result()
+                if job is not None:
+                    job.finish({"status": "cancelled"} if cancel_by_id else dict(result))
+
+        self._journal.submit(settle)
 
     async def _await_job(self, context: Any, job: Job, wait: float | None, *, follow: bool = False) -> dict[str, Any]:
         """Wait for ``job`` up to ``wait`` seconds, sending progress; then answer ``running``."""
-        began = time.monotonic()
         ready = job.done if follow else job.reply_ready
         try:
-            while not ready.is_set():
-                remaining = None if wait is None else wait - (time.monotonic() - began)
-                if remaining is not None and remaining <= 0:
-                    break
-                slice_seconds = (
-                    PROGRESS_INTERVAL_SECONDS if remaining is None else min(PROGRESS_INTERVAL_SECONDS, remaining)
-                )
-                finished = await anyio.to_thread.run_sync(ready.wait, slice_seconds, abandon_on_cancel=True)
-                if not finished:
-                    await self._progress(context, job)
+            # The reply budget includes progress reporting. Waiting itself uses no worker slot.
+            with anyio.move_on_after(wait) as budget:
+                while not ready.is_set():
+                    with anyio.move_on_after(PROGRESS_INTERVAL_SECONDS):
+                        await ready.wait_async()
+                    if not ready.is_set() and anyio.current_time() < budget.deadline:
+                        await self._progress(context, job)
         except anyio.get_cancelled_exc_class():
             # The client cancelled the request (stdio) or went away (HTTP stream): stop the work too.
             if not follow:
-                job.cancel("cancelled")
+                job.cancel(background=True)
             raise
         if job.done.is_set() and job.result is not None:
             return dict(job.result)
@@ -311,53 +447,96 @@ class MechaServer:
 
     # ------------------------------------------------------------------ tools
 
-    async def _execute(self, context: Any, arguments: Any, started: float, job: Job) -> dict[str, Any]:
+    def _preopening(self) -> bool:
+        return any(job.kind == "open_program" and job.owner is None for job in self.jobs.running())
+
+    async def _startup_binding(self, program: str | None, job: Job, started: float) -> ProgramBinding | None:
+        """The startup gate opens after --open jobs start, possibly before any of them have a binding."""
+        while not job.cancel_requested:
+            pending = self._preopening()
+            try:
+                return self.workspace.select(program, job.owner, startup_only=True, startup_requested_at=job.created)
+            except MechaError as exc:
+                if exc.code != STARTUP_PENDING and (exc.code != PROGRAM_NOT_OPEN or not pending):
+                    raise
+            left = self._remaining(started, STARTUP_WAIT_SECONDS)
+            if not left:
+                raise MechaError(STARTUP_PENDING, "The startup programs are still opening. Try again shortly.")
+            await anyio.sleep(min(left, ADMISSION_POLL_SECONDS))
+        return None
+
+    async def _execute(
+        self, context: Any, arguments: Any, started: float, job: Job, binding: ProgramBinding | None = None
+    ) -> dict[str, Any]:
         settings = self.settings
         timeout = min(arguments.timeout_seconds or settings.default_timeout, settings.max_timeout)
         max_chars = arguments.max_output_chars or settings.max_output_chars
-        session = await anyio.to_thread.run_sync(self.workspace.resolve, arguments.program, job.owner)
-        job.set_program(session.key)
+        if binding is None:
+            binding = await self._startup_binding(arguments.program, job, started)
+            if binding is None:
+                return {"status": "cancelled"}
+        session = binding.session
+
+        def validate() -> bool:
+            # A deadline abandons the wait but may leave a GUI call blocked in Java.
+            # Hold the slot on the worker until that call actually returns.
+            if not self._validation_slots.acquire(blocking=False):
+                return False
+            try:
+                self.workspace.validate(binding)
+                return True
+            finally:
+                self._validation_slots.release()
+
+        # Only validation may reach Ghidra. A late check can never dispatch code.
+        with anyio.move_on_after(self._remaining(started)) as validation:
+            await asyncio.wrap_future(self._journal.submit(job.set_program, session.key))
+            validated = await anyio.to_thread.run_sync(validate, abandon_on_cancel=True)
+        if validation.cancel_called:
+            return dict(_busy("Program validation exceeded the reply deadline. No code ran."), program=session.key)
+        if not validated:
+            return dict(_busy("Program validation is busy. No code ran. Try again shortly."), program=session.key)
         runner = session.execute(arguments.code, timeout=timeout, max_output_chars=max_chars)
-        remaining = self._remaining(started)
-        deadline = time.monotonic() + (timeout if remaining is None else remaining)
+        # Queueing uses the original reply deadline. The execution timeout
+        # applies to the snippet only, once a worker has accepted it.
+        budget = self._deadline()
+        deadline = started + budget if budget is not None else None
         try:
             # Wait on this task: a blocking thread could submit after its caller cancelled.
             while True:
                 await anyio.lowlevel.checkpoint()
                 if job.cancel_requested:
-                    result = {"status": "cancelled", "program": session.key}
-                    job.finish(result)
-                    return result
-                if self.workspace.submit_owned(session, job, runner):
+                    return {"status": "cancelled", "program": session.key}
+                if self.workspace.submit_owned(binding, job, runner, deadline=deadline):
                     break
-                left = deadline - time.monotonic()
+                left = deadline - time.monotonic() if deadline is not None else ADMISSION_POLL_SECONDS
                 if left <= 0:
                     busy = session.busy_with(job.owner) or {}
-                    result = {
+                    return {
                         "status": "busy",
                         "program": session.key,
                         "busy_with": busy,
                         "error": {
                             "type": BUSY,
-                            "message": f"{session.name} is busy with another call ({busy.get('kind', 'job')})",
+                            "message": f"The wait for {session.name} exceeded the reply deadline. No code ran.",
                             "hints": ["Wait for the running call or cancel it, then try again."],
                         },
                     }
-                    job.finish(result)
-                    return result
                 await anyio.sleep(min(left, ADMISSION_POLL_SECONDS))
         except anyio.get_cancelled_exc_class():
             job.cancel()
-            job.finish({"status": "cancelled", "program": session.key})
-            raise
-        except Exception as exc:
-            job.finish(error_envelope(exc, program=session.key))
+            if job.journal is None:
+                job.finish({"status": "cancelled", "program": session.key})
             raise
 
         return await self._await_job(context, job, self._remaining(started))
 
-    async def _search(self, _context: Any, arguments: Any, _started: float) -> dict[str, Any]:
-        return self.index.search(arguments.query, arguments.scope, arguments.limit)
+    async def _search(self, _context: Any, arguments: Any, started: float) -> dict[str, Any]:
+        with anyio.move_on_after(self._remaining(started)):
+            return await anyio.to_thread.run_sync(
+                self.index.search, arguments.query, arguments.scope, arguments.limit, abandon_on_cancel=True
+            )
+        return _busy("Search exceeded the reply deadline. Try again.")
 
     def search_from_code(self, query: str, scope: str = "all", limit: int = 8) -> dict[str, Any]:
         """``search(...)`` inside ``execute``: the same index, as Python data."""
@@ -397,12 +576,27 @@ class MechaServer:
             image_base=arguments.image_base,
             entry_point=arguments.entry_point,
         )
-        await anyio.to_thread.run_sync(self.workspace.start_open, spec, job)
+        # start_open only starts the dedicated open thread. Don't wait for an unrelated AnyIO worker.
+        self.workspace.start_open(spec, job)
         return await self._await_job(context, job, self._remaining(started))
 
-    async def _list_programs(self, _context: Any, _arguments: Any, _started: float) -> dict[str, Any]:
+    async def _list_programs(self, _context: Any, _arguments: Any, started: float) -> dict[str, Any]:
         owner = self._owner(_context, _arguments)
-        listing = await anyio.to_thread.run_sync(self.workspace.list, owner)
+
+        def read() -> dict[str, Any] | None:
+            # A timed-out Java call may still be waiting on the GUI. Keep its slot until it
+            # actually returns, so repeated list requests cannot accumulate blocked readers.
+            if not self._listing_slots.acquire(blocking=False):
+                return None
+            try:
+                return self.workspace.list(owner)
+            finally:
+                self._listing_slots.release()
+
+        with anyio.move_on_after(self._remaining(started)) as lookup:
+            listing = await anyio.to_thread.run_sync(read, abandon_on_cancel=True)
+        if lookup.cancel_called or listing is None:
+            return _busy("The program list is not available yet. Try again.")
         running = [job.summary() for job in self.jobs.running() if job.owner == owner]
         if running:
             listing["jobs"] = running
@@ -413,7 +607,9 @@ class MechaServer:
             )
         return listing
 
-    async def _close_program(self, context: Any, arguments: Any, started: float, job: Job) -> dict[str, Any]:
+    async def _close_program(
+        self, context: Any, arguments: Any, started: float, job: Job, binding: ProgramBinding
+    ) -> dict[str, Any]:
         """Close on a thread of its own and wait for it like any job.
 
         A close waits for the workspace's binding lock, which another
@@ -429,7 +625,7 @@ class MechaServer:
             except Exception:
                 pass
             try:
-                job.finish(self.workspace.close(arguments.program, arguments.save, job.owner, job))
+                job.finish(self.workspace.close_session(binding, arguments.save, job))
             except ExecutionInterrupted:
                 job.finish({"status": "cancelled"})
             except BaseException as exc:
@@ -445,38 +641,75 @@ class MechaServer:
         return await self._await_job(context, job, self._remaining(started))
 
     async def _job(self, context: Any, arguments: Any, started: float) -> dict[str, Any]:
-        if arguments.action == "history":
-            receipt = self.operations.receipt(arguments.job_id, offset=arguments.offset)
-            if receipt is None:
-                raise MechaError("JOB_NOT_FOUND", "No durable operation has this ID.")
-            if receipt.get("error", {}).get("type") == "OPERATION_OUTCOME_UNKNOWN":
-                if any(job.id == arguments.job_id for job in self.jobs.running()):
-                    receipt.pop("error")
-                    receipt["status"] = "running"
-            return receipt
+        history = arguments.action == "history"
+        cancel = arguments.action == "cancel"
+        limit = arguments.wait_seconds
+        if cancel:
+            limit = CANCEL_SETTLE_SECONDS if limit is None else min(CANCEL_SETTLE_SECONDS, limit)
         try:
             job = self.jobs.get(arguments.job_id)
         except MechaError:
-            receipt = self.operations.receipt(arguments.job_id)
+            job = None
+        if job is None or history:
+            # A new request can still be blocked on SQLite. Remember the cancellation now,
+            # even when the caller has no time left to wait for publication or a receipt.
+            registering = self._admissions.get(arguments.job_id)
+            if cancel and registering:
+                first = registering[0]
+                if not first.cancelled:
+                    # Queue independently of the caller's wait budget. If the original
+                    # INSERT fails, settle its ID before a later retry can dispatch.
+                    self._journal.submit(self.jobs.cancel_registration, first.kind, first.arguments)
+                for admission in registering:
+                    admission.cancelled = True
+            running = job is None or not job.done.is_set()
+            with anyio.move_on_after(self._remaining(started, limit)) as read:
+                receipt = await asyncio.wrap_future(
+                    self._journal.submit(
+                        self.operations.receipt, arguments.job_id, offset=arguments.offset if history else None
+                    )
+                )
+            if read.cancel_called:
+                if registering and not history:
+                    return {
+                        "status": "running",
+                        "job_id": arguments.job_id,
+                        "phase": "registering",
+                        "hint": "Cancel was requested during registration. Check this job again."
+                        if cancel
+                        else "Registration is pending. Check this job again.",
+                    }
+                return dict(_busy("The operation journal is busy. Check this job again."), job_id=arguments.job_id)
+            if job is None:
+                # A reservation queued before this lookup may just have published a live job.
+                try:
+                    job = self.jobs.get(arguments.job_id)
+                except MechaError:
+                    if receipt is None:
+                        raise
+                    return receipt
+        if history:
             if receipt is None:
-                raise
-            return receipt
-        remaining = self._remaining(started)
-        if arguments.action == "cancel":
-            requested = job.cancel("cancelled")
-            result = await self._await_job(context, job, CANCEL_SETTLE_SECONDS, follow=True)
-            if result.get("status") == "running":
+                raise MechaError("JOB_NOT_FOUND", "No durable operation has this ID.")
+            if running and receipt.get("error", {}).get("type") == "OPERATION_OUTCOME_UNKNOWN":
+                receipt.pop("error")
+                receipt["status"] = "running"
+            return job.reply(receipt)
+
+        requested = cancel and job.cancel(background=True)
+        wait = self._remaining(started, limit)
+        result = await self._await_job(context, job, wait, follow=True)
+        if cancel:
+            if result.get("status") == "running" and not requested:
+                result["hint"] = "The work has ended and its result is being recorded. Check this job again."
+            elif result.get("status") == "running":
                 result["hint"] = (
                     "Cancel was requested; the work has not stopped yet (it may be inside a long Java call). "
                     "Call job again to see the outcome."
                 )
             elif not requested:
                 result.setdefault("note", "The job had already finished; this is its result.")
-            return result
-        wait = remaining
-        if arguments.wait_seconds is not None:
-            wait = arguments.wait_seconds if remaining is None else min(arguments.wait_seconds, remaining)
-        return await self._await_job(context, job, wait, follow=True)
+        return job.reply(result)
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -497,6 +730,7 @@ class MechaServer:
             self.backend.shutdown()
         except Exception:
             logger.exception("backend shutdown failed")
+        self._journal.shutdown()
         self.operations.close()
 
 

@@ -57,16 +57,19 @@ class Decompiler:
                 self._interface = None
             self._cache.clear()
 
-    def results(self, function: Any, timeout: float = 30) -> Any:
-        """Raw ``DecompileResults`` for ``function`` (not cached)."""
-        context = self._context
-        context.check_cancelled()
-        if context.in_write_section:
+    def _check_access(self) -> None:
+        if self._context.in_write_section:
             raise MechaError(
                 WRITE_SECTION,
                 "decompiling inside db.write() is not allowed",
                 hint="Decompile first, keep what you need in variables, then call db.write() for the changes only.",
             )
+        self._context.check_cancelled()
+
+    def results(self, function: Any, timeout: float = 30) -> Any:
+        """Raw ``DecompileResults`` for ``function`` (not cached)."""
+        self._check_access()
+        context = self._context
         seconds = max(1, math.ceil(timeout))
         with self._lock:
             interface = self._open()
@@ -83,6 +86,7 @@ class Decompiler:
 
     def c_code(self, function: Any, timeout: float = 30) -> str:
         """Decompiled C for ``function``; raises ``DECOMPILE_FAILED`` with Ghidra's message."""
+        self._check_access()
         entry = function.getEntryPoint()
         key = (str(entry), int(self._context.program.getModificationNumber()))
         cached = self._cache.get(key)

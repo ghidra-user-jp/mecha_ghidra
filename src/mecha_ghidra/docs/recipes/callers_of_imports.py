@@ -2,9 +2,10 @@
 One call instead of one xref query per API. Keywords: callers of import, API usage, who calls CreateFile, xrefs to imported function.
 """
 
-wanted = [s.name for s in db.imports()][:8]  # or: ["CreateFileW", "WriteFile", "connect"]
+wanted = db.imports()[:8]  # or db.imports("CreateFileW|WriteFile|connect")
 usage = {}
-for name in wanted:
-    sites = db.xrefs_to(name)
-    usage[name] = sorted({(x.function or "?", hex(x.from_address)) for x in sites if isinstance(x.from_address, int)})
+for symbol in wanted:
+    sites = db.xrefs_to(symbol)
+    key = f"{symbol.library or '?'}::{symbol.name}@{symbol.address}"
+    usage[key] = sorted({(x.function or "?", x.to_wire()["from_address"]) for x in sites})
 usage

@@ -61,7 +61,7 @@ class FakeProgram:
         self.threads: list[str] = []  # the thread of every startTransaction / undo
         self.locked = False  # Ghidra's modification lock: held while it saves or a save prompt is up
         self._next = 0
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     def getName(self) -> str:  # noqa: N802
         return self.name
@@ -135,8 +135,25 @@ class FakeEdt:
         while (work := self._work.get()) is not None:
             work()
 
+    @staticmethod
+    def lock_for_save(program: Any) -> bool:
+        if isinstance(program, FakeProgram):
+            return program.lock("Mecha: save")
+        from mecha_ghidra.gui.write import _SwingEdt
+
+        return _SwingEdt.lock_for_save(program)
+
     def is_edt(self) -> bool:
         return threading.current_thread() is self.thread
+
+    @staticmethod
+    def transaction_guard(program):
+        if isinstance(program, FakeProgram):
+            return program._lock
+        # Runtime tests use a real ProgramDB with only Swing's dispatch replaced.
+        from mecha_ghidra.gui.write import _SwingEdt
+
+        return _SwingEdt.transaction_guard(program)
 
     def run(self, function: Callable[[], Any]) -> Any:
         if self.is_edt():

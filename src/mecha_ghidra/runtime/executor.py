@@ -10,6 +10,7 @@ is raised to the caller.
 from __future__ import annotations
 
 import ast
+import copy
 import itertools
 import linecache
 import sys
@@ -17,14 +18,21 @@ import textwrap
 import threading
 import time
 import traceback
-from types import CodeType
+from types import CodeType, FunctionType
 from typing import TYPE_CHECKING, Any
 
-from mecha_ghidra.config import STREAM_CAPTURE_CHARS
+from mecha_ghidra.config import DEFAULT_MAX_OUTPUT_CHARS, STREAM_CAPTURE_CHARS
 from mecha_ghidra.errors import ExecutionInterrupted, MechaError
 from mecha_ghidra.runtime.hints import hints_for
 from mecha_ghidra.runtime.interrupt import INTERRUPT_GLOBAL, USER_FILENAME_PREFIX, guard_handlers
-from mecha_ghidra.runtime.serialize import fit_to_budget, to_jsonable, type_label
+from mecha_ghidra.runtime.serialize import (
+    IterationStats,
+    close_result,
+    fit_to_budget,
+    formatting_error,
+    to_jsonable,
+    type_label,
+)
 from mecha_ghidra.runtime.streams import CapturedOutput
 
 if TYPE_CHECKING:
@@ -95,7 +103,18 @@ def _java_details(exc: BaseException) -> dict[str, Any]:
     return details
 
 
-def describe_exception(exc: BaseException, namespace: dict[str, Any] | None = None) -> dict[str, Any]:
+def _conversion_stats(session: ProgramSession | None, deadline: float | None) -> IterationStats:
+    return IterationStats(check_cancelled=session.check_cancelled if session else None, deadline=deadline)
+
+
+@formatting_error()
+def describe_exception(
+    exc: BaseException,
+    namespace: dict[str, Any] | None = None,
+    *,
+    session: ProgramSession | None = None,
+    deadline: float | None = None,
+) -> dict[str, Any]:
     """The ``error`` object of an envelope: type, message, user-frame traceback, Java details, hints."""
     java = _java_details(exc) if _is_java_exception(exc) else None
     if isinstance(exc, MechaError):
@@ -125,22 +144,74 @@ def describe_exception(exc: BaseException, namespace: dict[str, Any] | None = No
     hints = hints_for(exc, namespace)
     if hints:
         error["hints"] = hints
-    if isinstance(exc, MechaError) and exc.details:
-        error["details"] = exc.details
+    if isinstance(exc, MechaError):
+        # Details may come from the snippet. Freeze the same JSON representation
+        # for the first response, job lookups and operation-id retries.
+        try:
+            if exc.details:
+                stats = _conversion_stats(session, deadline)
+                details = to_jsonable(exc.details, iterations=stats)
+                if isinstance(details, dict):
+                    shown, truncated = fit_to_budget(details, DEFAULT_MAX_OUTPUT_CHARS, iterations=stats)
+                    error["details"] = shown
+                    if truncated:
+                        error.setdefault("hints", []).append("Some error details were truncated.")
+        except ExecutionInterrupted:
+            raise
+        except BaseException:
+            # Even a broken converter must leave the original failure intact.
+            error.setdefault("hints", []).append("Could not convert the error details to JSON.")
     return error
 
 
-def _new_threads(before: set[threading.Thread]) -> list[str]:
-    current = threading.current_thread()
-    return sorted(
-        thread.name
-        for thread in threading.enumerate()
-        if thread not in before
-        and thread is not current
-        and thread.is_alive()
-        and not isinstance(thread, threading._DummyThread)
-        and not thread.name.startswith("mecha-")
-    )
+class _ThreadWatch:
+    """A process-wide thread snapshot alone cannot attribute overlapping executions."""
+
+    _lock = threading.Lock()
+    _active: set[_ThreadWatch] = set()
+
+    def __enter__(self) -> _ThreadWatch:
+        with self._lock:
+            self.before = {id(thread): thread for thread in threading.enumerate()}
+            self.overlap = bool(self._active)
+            for other in self._active:
+                other.overlap = True
+            self._active.add(self)
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        with self._lock:
+            self._active.discard(self)
+            self.started = [thread for thread in threading.enumerate() if id(thread) not in self.before]
+
+    def remaining(self, namespace: dict[str, Any]) -> list[str]:
+        names = []
+        references = tuple(namespace.values()) if self.overlap and self.started else ()
+        for thread in self.started:
+            if not thread.is_alive() or isinstance(thread, threading._DummyThread) or thread.name.startswith("mecha-"):
+                continue
+            if self.overlap:
+                # Only report a thread linked to this program. An anonymous
+                # thread running a library function cannot be attributed.
+                target = getattr(thread, "_target", None) if type(thread) is threading.Thread else None
+                local_target = type(target) is FunctionType and target.__globals__ is namespace
+                if not local_target and not any(thread is item for item in references):
+                    continue
+            names.append(thread.name)
+        return sorted(names)
+
+
+def _prepare_result(value: Any, max_output_chars: int, iterations: IterationStats) -> tuple[dict[str, Any], Any]:
+    converted = to_jsonable(value, iterations=iterations)
+    shown, truncated = fit_to_budget(converted, max_output_chars, iterations=iterations)
+    # One-shot iterators are exhausted even when nested inside another container.
+    # Keep their materialized values in the namespace. Only the displayed portion
+    # needs an independent copy for job history and operation-id retries.
+    snapshot = iterations.consumed_iterator or (iterations.limited and not iterations.root_range)
+    output = {"result": copy.deepcopy(shown) if snapshot else shown, "result_type": type_label(value)}
+    if truncated is not None:
+        output["truncated"] = truncated
+    return output, converted if snapshot else value
 
 
 def run_snippet(session: ProgramSession, code: str, *, timeout: float, max_output_chars: int) -> dict[str, Any]:
@@ -172,24 +243,48 @@ def run_snippet(session: ProgramSession, code: str, *, timeout: float, max_outpu
 
     session.begin_execution(timeout)
     deadline = time.monotonic() + timeout
-    namespace[INTERRUPT_GLOBAL] = ExecutionInterrupted
-    namespace.pop("result", None)
-    threads_before = set(threading.enumerate())
-    value: Any = None
-    jsonable: Any = None
-    failure: BaseException | None = None
-    with CapturedOutput(STREAM_CAPTURE_CHARS) as captured:
+    iterations = _conversion_stats(session, deadline)
+    failure: dict[str, Any] | None = None
+    interrupt_reason = None
+    with _ThreadWatch() as threads, CapturedOutput(STREAM_CAPTURE_CHARS) as captured:
         session.capture = captured
         session.interrupter.install()
         try:
-            if statements is not None:
-                exec(statements, namespace)
-            value = eval(expression, namespace) if expression is not None else namespace.get("result")
-            # Inside the guarded region: converting may run the snippet's own generators.
-            jsonable = to_jsonable(value)
+            namespace[INTERRUPT_GLOBAL] = ExecutionInterrupted
+            value = None
+            prepared = False
+            try:
+                if statements is not None:
+                    exec(statements, namespace)
+                value = eval(expression, namespace) if expression is not None else namespace.get("result")
+                output, previous = _prepare_result(value, max_output_chars, iterations)
+                prepared = True
+            finally:
+                # A trailing expression or an exception may have left a
+                # different, partially consumed iterator in the reserved slot.
+                reserved = namespace.pop("result", None)
+                if reserved is not value:
+                    if prepared:
+                        close_result(reserved)
+                    else:
+                        iterations.close_after_failure(reserved)
+            if value is None and ends_with_assignment and not captured.stdout.total:
+                output["note"] = _NO_RESULT_NOTE
+            if session.cancel_reason is None and time.monotonic() < deadline:
+                namespace["_"] = previous
+        except ExecutionInterrupted as exc:
+            interrupt_reason = exc.reason or "cancelled"
         except BaseException as exc:
-            failure = exc
+            # Formatting an exception may itself invoke user code.
+            try:
+                failure = describe_exception(exc, namespace, session=session, deadline=deadline)
+            except ExecutionInterrupted as interruption:
+                interrupt_reason = interruption.reason or "cancelled"
+            except BaseException:
+                failure = {"type": type(exc).__name__, "message": "could not format exception", "traceback": ""}
         finally:
+            namespace.pop("result", None)
+            value = previous = reserved = None
             session.interrupter.uninstall()
             session.capture = None
 
@@ -197,12 +292,12 @@ def run_snippet(session: ProgramSession, code: str, *, timeout: float, max_outpu
     if interrupted is None and time.monotonic() >= deadline:
         interrupted = "timeout"
     state = session.end_execution()
-    if isinstance(failure, ExecutionInterrupted) or interrupted is not None:
+    if interrupt_reason is not None or interrupted is not None:
         # A Java call woken by the interrupt raises its own exception (InterruptedException, a
         # cancelled-task error...); the cause is still our timeout or cancel.  The session's reason
         # comes first: an interrupt raised elsewhere (the GUI's write section asks the monitor, which
         # only knows that it was cancelled) may name the wrong one.
-        reason = interrupted or (failure.reason if isinstance(failure, ExecutionInterrupted) else "cancelled")
+        reason = interrupted or interrupt_reason
         envelope["status"] = reason if reason in ("timeout", "cancelled") else "cancelled"
         envelope["error"] = {
             "type": "TIMEOUT" if envelope["status"] == "timeout" else "CANCELLED",
@@ -219,23 +314,18 @@ def run_snippet(session: ProgramSession, code: str, *, timeout: float, max_outpu
         }
     elif failure is not None:
         envelope["status"] = "error"
-        envelope["error"] = describe_exception(failure, namespace)
+        envelope["error"] = failure
     else:
-        namespace["_"] = jsonable if hasattr(value, "__next__") else value
-        shown, truncated = fit_to_budget(jsonable, max_output_chars)
-        envelope["result"] = shown
-        envelope["result_type"] = type_label(value)
-        if truncated is not None:
-            envelope["truncated"] = truncated
-        if value is None and ends_with_assignment and not captured.stdout.total:
-            envelope["note"] = _NO_RESULT_NOTE
+        envelope.update(output)
 
+    if iterations.cleanup_errors and "error" in envelope:
+        envelope["error"].setdefault("hints", []).extend(iterations.cleanup_errors)
     if captured.stdout.total:
         envelope["stdout"] = captured.stdout.getvalue()
     if captured.stderr.total:
         envelope["stderr"] = captured.stderr.getvalue()
     envelope.update(state)
-    stray = _new_threads(threads_before)
+    stray = threads.remaining(namespace)
     if stray:
         envelope["stray_threads"] = stray
     return finish()

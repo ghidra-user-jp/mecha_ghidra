@@ -368,7 +368,7 @@ async def test_closing_the_tab_in_ghidra_ends_the_binding_and_the_program_really
         await value(client, f"second_raw = gui_program({SECOND!r})\nhuman_close({SECOND!r})")
         assert await until(client, f"{SECOND!r} not in gui_tabs()")
         gone = await run(client, "1", SECOND)
-        assert gone["error"]["type"] == "PROGRAM_NOT_OPEN" and "closed in Ghidra" in gone["error"]["message"]
+        assert gone["error"]["type"] == "PROGRAM_NOT_OPEN"
         # This server's consumer goes too, so the program is not kept open behind the user's back.
         assert await until(client, "bool(second_raw.isClosed())"), "the consumer of the closed tab was not released"
         listing = await call(client, "list_programs")
@@ -390,6 +390,11 @@ def spin():
 db.write('spin', spin)
 """
     async with AnalysisClient(live.url) as client:
+        await wait_until_ready(client, live.log)
+        assert (await call(client, "open_program", {"path": PROGRAM}))["status"] == "ok"
+        before = await value(
+            client, SETUP + "(listing.getComment(CommentType.EOL, base.add(4)), str(program.getUndoName()))"
+        )
         started = time.monotonic()
         envelope = await run(client, code, timeout_seconds=3)
         assert envelope["status"] == "timeout", envelope
@@ -399,7 +404,7 @@ db.write('spin', spin)
             "(listing.getComment(CommentType.EOL, base.add(4)), program.getCurrentTransactionInfo() is None,"
             " str(program.getUndoName()), db.gui.context()['tool'])",
         )
-        assert after == [None, True, "Set Comment", "CodeBrowser"], "rolled back, and the GUI thread is free again"
+        assert after == [before[0], True, before[1], "CodeBrowser"], "rolled back, and the GUI thread is free again"
 
 
 async def test_a_write_under_ghidras_save_prompt_is_refused_and_ghidra_stays_responsive(live):
@@ -429,6 +434,42 @@ async def test_a_write_under_ghidras_save_prompt_is_refused_and_ghidra_stays_res
             client, "db.set_comment(base.add(6), 'after the prompt')\nlisting.getComment(CommentType.EOL, base.add(6))"
         )
         assert written == "after the prompt"
+
+
+async def test_cancel_during_code_browser_startup_does_not_show_a_tab(live):
+    """Hold a real open at the return from CodeBrowser readiness until MCP cancels it."""
+    async with AnalysisClient(live.url) as client:
+        await wait_until_ready(client, live.log)
+        assert (await call(client, "open_program", {"path": PROGRAM}))["status"] == "ok"
+        await value(
+            client,
+            HUMAN
+            + """
+import threading
+from mecha_ghidra.gui import backend as gui_backend
+open_monitors = []
+resume_open = threading.Event()
+ensure_browser = gui_backend.readiness.ensure_code_browser
+def pause_after_ready(project):
+    tool = ensure_browser(project)
+    open_monitors.append(db._context.backend._local.monitor)
+    assert resume_open.wait(30)
+    return tool
+gui_backend.readiness.ensure_code_browser = pause_after_ready
+""",
+        )
+        try:
+            pending = structured(await client.call_tool("open_program", {"path": UNANALYZED}))
+            assert pending["status"] == "running" and await until(client, "bool(open_monitors)"), pending
+            cancel = {"job_id": pending["job_id"], "action": "cancel", "wait_seconds": 0}
+            assert structured(await client.call_tool("job", cancel))["status"] == "running"
+            assert await until(client, "bool(open_monitors[0].isCancelled())")
+        finally:
+            await value(client, "gui_backend.readiness.ensure_code_browser = ensure_browser\nresume_open.set()")
+        assert (await call(client, "job", {"job_id": pending["job_id"]}))["status"] == "cancelled"
+        assert await value(
+            client, f"run_on_edt(lambda: None)\n{UNANALYZED!r} not in gui_tabs() and not modal_dialog_titles()"
+        )
 
 
 async def test_the_analysis_prompt_is_left_to_the_user(live):
@@ -493,6 +534,316 @@ async def test_save_is_ghidras_own_save(live):
         assert envelope["result"] == [False, False] and envelope["unsaved"] is False
         card = await call(client, "open_program", {"path": PROGRAM})
         assert card["unsaved"] is False and card["already_open"] is True
+
+
+async def open_test_tabs(client: Client, live: Runtime) -> None:
+    """Drive Ghidra from PROGRAM while SECOND is busy or no longer bound."""
+    await wait_until_ready(client, live.log)
+    for path in (PROGRAM, SECOND):
+        assert (await call(client, "open_program", {"path": path}))["status"] == "ok"
+    await value(client, HUMAN)
+    assert await until(client, "not modal_dialog_titles()")
+
+
+async def test_joined_commit_observes_the_last_participants_checkpoint(live):
+    """The worker must not read the outcome until the last participant leaves the manager monitor."""
+    code = """
+import threading, time
+from mecha_ghidra.gui.write import _SwingEdt
+from ghidra.program.model.listing import CommentType
+published = threading.Event()
+participants = []
+def change():
+    program.getListing().setComment(db.entry_points[0].raw.getEntryPoint(), CommentType.POST, 'joined commit')
+    other = program.startTransaction('Auto Analysis')
+    info = program.getCurrentTransactionInfo()
+    def finish():
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with _SwingEdt.transaction_guard(program):
+                if info.getOpenSubTransactions().size() == 1:
+                    program.endTransaction(other, True)
+                    # Keep the monitor a little longer so early reads are observable.
+                    time.sleep(0.2)
+                    published.set()
+                    return
+            time.sleep(0.01)
+        program.endTransaction(other, False)
+    worker = threading.Thread(target=finish)
+    participants.append(worker)
+    worker.start()
+db.write('joined commit', change)
+observed = published.is_set()
+participants[0].join(5)
+observed, db.comments(db.entry_points[0]).get('post')
+"""
+    async with AnalysisClient(live.url) as client:
+        await open_test_tabs(client, live)
+        result = await run(client, code, SECOND)
+        assert result["status"] == "ok" and result["result"] == [True, "joined commit"], result
+        assert result["changes"] == [{"kind": "write", "count": 1, "example": "joined commit"}]
+        assert await value(client, "db.undo()", SECOND) == ["joined commit"]
+
+
+async def test_save_waits_for_a_transaction_starting_just_before_reservation(live):
+    """Start a real background transaction after the worker has found the program idle."""
+    code = (
+        HUMAN
+        + """
+import threading
+from mecha_ghidra.gui.backend import save_in_gui
+from mecha_ghidra.gui.edt import is_edt
+from mecha_ghidra.gui.write import WriteBoundary
+started = threading.Event()
+dialogs = []
+locks = []
+def background_command():
+    tx = program.startTransaction('Auto Analysis')
+    try:
+        started.set()
+        threading.Event().wait(0.25)
+        dialogs.extend(modal_dialog_titles())
+        if 'Save Program (Busy)' in dialogs:
+            human_dismiss_dialogs()
+    finally:
+        program.endTransaction(tx, True)
+worker = threading.Thread(target=background_command)
+def probe():
+    if is_edt():
+        if not started.is_set():
+            worker.start()
+            assert started.wait(3)
+        locks.append(bool(program.isLocked()))
+original = db.comments(db.entry_points[0]).get('eol')
+db.set_comment(db.entry_points[0], 'save reservation')
+save_in_gui(AppInfo.getActiveProject(), program, WriteBoundary(), probe)
+worker.join(5)
+state = dialogs, locks[-1], bool(program.isLocked()), bool(program.isChanged())
+db.set_comment(db.entry_points[0], original)
+db.save()
+state
+"""
+    )
+    async with AnalysisClient(live.url) as client:
+        await open_test_tabs(client, live)
+        assert await value(client, code, SECOND) == [[], True, False, False]
+
+
+async def test_expired_undo_and_save_do_not_run_when_swing_becomes_available(live):
+    """Hold the test GUI's event queue briefly while each operation reaches its timeout."""
+    queue_work = """
+import threading
+from mecha_ghidra.gui.edt import post_to_edt, run_on_edt
+started = threading.Event()
+def hold_queue():
+    started.set()
+    threading.Event().wait(1.5)
+post_to_edt(hold_queue)
+assert started.wait(1)
+"""
+    state = "(db.comments(db.entry_points[0]).get('eol'), bool(program.isChanged()), str(program.getUndoName()))"
+    async with AnalysisClient(live.url) as client:
+        await open_test_tabs(client, live)
+        await value(client, "db.set_comment(db.entry_points[0], 'keep this change')", SECOND)
+        before = await value(client, state, SECOND)
+        assert before[0] == "keep this change" and before[1] and before[2].startswith("Mecha: ")
+        await value(client, f"human_select({PROGRAM!r})")
+        assert await until(client, "gui_manager().getCurrentProgram() == program")
+        for operation in ("db.undo()", "db.save()", "db.gui.show(db.entry_points[0])"):
+            result = await run(client, queue_work + operation, SECOND, timeout_seconds=0.5)
+            assert result["status"] == "timeout", result
+            # A synchronous no-op on Swing ensures every earlier message has been processed.
+            assert await value(client, "run_on_edt(lambda: None)\n" + state, SECOND) == before
+            assert await value(client, "gui_manager().getCurrentProgram() == program")
+        await value(client, "db.undo()", SECOND)
+
+
+@pytest.mark.parametrize(("reopen_immediately", "pending_action"), [(False, "save"), (True, "save"), (True, "close")])
+async def test_dont_save_discards_the_edit_while_a_request_is_waiting(live, reopen_immediately, pending_action):
+    discard = """
+from java.awt import Container
+from javax.swing import JButton
+def discard_changes():
+    pending = [w for w in Window.getWindows()
+               if isinstance(w, Dialog) and w.isVisible() and str(w.getTitle()) == 'Save Program?']
+    while pending:
+        item = pending.pop()
+        if isinstance(item, JButton) and str(item.getText()) == "Don't Save":
+            item.doClick(0)
+            return
+        if isinstance(item, Container):
+            pending.extend(item.getComponents())
+    raise AssertionError("Ghidra's Don't Save button was not found")
+run_on_edt(discard_changes)
+"""
+    read = "db.comments(db.entry_points[0]).get('eol')"
+    async with AnalysisClient(live.url) as client:
+        await open_test_tabs(client, live)
+        original = await value(client, read, SECOND)
+        await value(client, "db.set_comment(db.entry_points[0], 'discard this edit')", SECOND)
+        assert await value(client, read, SECOND) == "discard this edit" != original
+        await value(
+            client,
+            f"""
+closing = gui_program({SECOND!r})
+reopened = []
+def close_tab():
+    manager = gui_manager()
+    source = closing.getDomainFile()
+    if manager.closeProgram(closing, False) and {reopen_immediately!r}:
+        reopened.append(manager.openProgram(source))
+post_to_edt(close_tab)
+""",
+        )
+        assert await until(client, "modal_dialog_titles()") == ["Save Program?"]
+        assert await value(client, "bool(closing.isLocked())")
+        if pending_action == "save":
+            # The reply deadline expires while db.save() is waiting for the prompt's lock.
+            pending = structured(await client.call_tool("execute", {"program": SECOND, "code": "db.save()"}))
+            assert pending["status"] == "running", pending
+            await value(client, discard)
+            refused = await call(client, "job", {"job_id": pending["job_id"]})
+            assert refused["status"] == "error" and refused["error"]["type"] == "PROGRAM_NOT_OPEN", refused
+        else:
+            # Hold the close worker just before Swing takes its release. The tab
+            # must still find the consumer and release it before the immediate reopen.
+            await value(
+                client,
+                """
+import threading
+from mecha_ghidra.gui import backend as gui_backend
+pending_release = threading.Event()
+resume_release = threading.Event()
+def pause_release(callback):
+    gui_backend.run_on_edt = run_on_edt
+    pending_release.set()
+    assert resume_release.wait(30)
+    return run_on_edt(callback)
+gui_backend.run_on_edt = pause_release
+""",
+            )
+            try:
+                pending = structured(await client.call_tool("close_program", {"program": SECOND}))
+                assert pending["status"] == "running" and await value(client, "pending_release.is_set()"), pending
+                await value(client, discard)
+                assert await until(client, "bool(reopened) and bool(closing.isClosed())")
+            finally:
+                await value(client, "gui_backend.run_on_edt = run_on_edt\nresume_release.set()")
+            closed = await call(client, "job", {"job_id": pending["job_id"]})
+            assert closed["status"] == "ok", closed
+        assert await until(client, "bool(closing.isClosed())")
+        if reopen_immediately:
+            # A new tab, opened within the very same Swing callback, must show
+            # the on-disk version. Close it before checking the disk again.
+            assert await until(client, "bool(reopened)")
+            assert await value(client, f"reopened[0] == gui_program({SECOND!r}) and reopened[0] != closing")
+            assert (await call(client, "open_program", {"path": SECOND}))["unsaved"] is False
+            assert await value(client, read, SECOND) == original
+            await value(client, f"human_close({SECOND!r})")
+            assert await until(client, "bool(reopened[0].isClosed())")
+        assert (await call(client, "open_program", {"path": SECOND}))["status"] == "ok"
+        assert await value(client, read, SECOND) == original
+
+
+async def test_save_as_before_a_hidden_program_is_shown_leaves_it_hidden(live):
+    """A plugin keeps a Program hidden while the user saves it under another name."""
+    async with AnalysisClient(live.url) as client:
+        await open_test_tabs(client, live)
+        code = f"""
+from unittest.mock import patch
+from ghidra.framework.model import DomainFile
+from mecha_ghidra.gui import backend as gui_backend
+project = AppInfo.getActiveProject()
+source = project.getProjectData().getFile({UNANALYZED!r})
+manager = gui_manager()
+hidden = run_on_edt(lambda: manager.openProgram(source, DomainFile.DEFAULT_VERSION, ProgramManager.OPEN_HIDDEN))
+def save_as_then_post(callback, **options):
+    run_on_edt(lambda: source.getParent().createFile('HiddenCopy.exe', hidden, monitor))
+    post_to_edt(callback, **options)
+try:
+    assert not manager.isVisible(hidden)
+    with patch.object(gui_backend, 'post_to_edt', save_as_then_post):
+        gui_backend.open_in_gui(project, source, monitor)
+finally:
+    hidden_path = str(hidden.getDomainFile().getPathname())
+    was_shown = bool(manager.isVisible(hidden))
+    run_on_edt(lambda: manager.closeProgram(hidden, True))
+"""
+        refused = await run(client, code)
+        assert refused["status"] == "error" and refused["error"]["type"] == "PROGRAM_OPEN_FAILED", refused
+        assert await value(client, "hidden_path, was_shown") == ["/HiddenCopy.exe", False]
+
+
+async def test_save_as_after_the_tab_check_refuses_the_old_write(live):
+    """Change the file of a real Program after its tab and file ID have been checked."""
+    async with AnalysisClient(live.url) as client:
+        await open_test_tabs(client, live)
+        await value(client, f"changing = gui_program({SECOND!r})")
+        code = """
+from unittest.mock import patch
+edt = db._context.backend.boundary._edt
+guard = edt.transaction_guard
+def save_as_before_lock(target):
+    target.getDomainFile().getParent().createFile('BeforeLock.exe', target, monitor)
+    return guard(target)
+with patch.object(edt, 'transaction_guard', save_as_before_lock):
+    db.set_comment(db.entry_points[0], 'wrong target')
+"""
+        refused = await run(client, code, SECOND)
+        assert refused["status"] == "error" and refused["error"]["type"] == "PROGRAM_NOT_OPEN", refused
+        assert await value(client, "str(changing.getDomainFile().getPathname())") == "/BeforeLock.exe"
+        assert await value(client, "bool(changing.isChanged())") is False
+        await value(client, "human_close('/BeforeLock.exe')")
+        assert await until(client, "bool(changing.isClosed())")
+
+
+@pytest.mark.parametrize("reopen_immediately", [True, False])
+async def test_save_as_expires_the_old_program_path(live, reopen_immediately):
+    async with AnalysisClient(live.url) as client:
+        await open_test_tabs(client, live)
+        copy_name = "Immediate.exe" if reopen_immediately else "SavedAs.exe"
+        # The same call as Ghidra's SaveAsTask, with the destination already chosen.
+        save_as = f"""
+source = gui_program({SECOND!r})
+source.getDomainFile().getParent().createFile({copy_name!r}, source, monitor)
+str(source.getDomainFile().getPathname())
+"""
+        copy_path = "/" + copy_name
+        assert await value(client, save_as) == copy_path
+        if not reopen_immediately:
+            assert await until(client, f"{copy_path!r} in gui_tabs()")
+            refused = await run(client, "db.set_comment(db.entry_points[0], 'wrong target')", SECOND)
+            assert refused["status"] == "error" and refused["error"]["type"] == "PROGRAM_NOT_OPEN", refused
+        reopened = await call(client, "open_program", {"path": SECOND})
+        assert reopened["status"] == "ok", (reopened, await value(client, "gui_tabs()"))
+        assert await value(client, "str(program.getDomainFile().getPathname())", SECOND) == SECOND
+        assert await value(client, "bool(source.isChanged())") is False
+        await value(client, f"human_close({copy_path!r})")
+        assert await until(client, f"{copy_path!r} not in gui_tabs()")
+
+
+async def test_save_as_round_trip_never_revives_the_old_binding(live):
+    """Replace the file behind a still-visible Program without checking it between Save As calls."""
+    async with AnalysisClient(live.url) as client:
+        await open_test_tabs(client, live)
+        original = await value(client, "old_binding = True\ndb.comments(db.entry_points[0]).get('eol')", SECOND)
+        round_trip = f"""
+source = gui_program({SECOND!r})
+old_file = source.getDomainFile()
+old_id = str(old_file.getFileID())
+folder = old_file.getParent()
+folder.createFile('RoundTrip.exe', source, monitor)
+old_file.setName('BeforeRoundTrip.exe')
+folder.createFile('Second.exe', source, monitor)
+bool(old_file.equals(source.getDomainFile())), old_id != str(source.getDomainFile().getFileID())
+"""
+        assert await value(client, round_trip) == [True, True]
+        edit = "db.set_comment(db.entry_points[0], 'wrong generation')\ndb.save()"
+        refused = await run(client, edit, SECOND)
+        assert refused["status"] == "error" and refused["error"]["type"] == "PROGRAM_NOT_OPEN", refused
+        assert (await call(client, "open_program", {"path": SECOND}))["status"] == "ok"
+        assert await value(client, "'old_binding' in globals()", SECOND) is False
+        assert await value(client, "db.comments(db.entry_points[0]).get('eol')", SECOND) == original
 
 
 async def test_stdio_relays_attach_to_the_running_runtime_and_share_it(live):

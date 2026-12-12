@@ -45,6 +45,12 @@ db.shared.checkin("name the window setup")   # a new version; keeps the checkout
 Things to know:
 
 - **Save before checking in.** `checkin` refuses unsaved changes and says to call `db.save()`.
+- If a call is cancelled or reopening fails after `add`, `checkout`, `checkin` or `update` succeeds, the completed operation appears in `changes` and the operation history. Check the history and `db.shared.status()` before retrying.
+- Another Ghidra consumer can keep the file checked out after `add` or `checkin(..., keep_checked_out=False)`. Check the returned `checked_out` field. Check-in history records the new version, the requested setting and the observed checkout state. If Ghidra refuses `undo_checkout()` with `FILE_IN_USE`, unsaved edits can still be present.
+- Cancelling `undo_checkout()` before it starts releasing the program preserves the checkout and local edits. Once release starts, edits can be lost even if the call reports cancellation. Check `changes` for `undo_checkout` or `discard`, then inspect `db.shared.status()`.
+- `undo_checkout(keep=True)` returns the saved copy's path in `kept` when it can identify the new file. If a copy already exists, Ghidra adds a number such as `.keep.1`. If the path is uncertain, the result includes a `note`.
+- A read-only copy stays at the version fetched. Check `can_update` when a newer version is available. If reloading fails with `REOPEN_FAILED`, use `open_program` to reopen it.
+- If a different file takes the same path during a reload, the server stops with `PROGRAM_CHANGED` and closes the original session. Check `changes` and the repository history for operations that already committed. Verify the intended file before calling `open_program` again.
 - **No merges.** If someone else checked in since your checkout, check-in and update answer `MERGE_REQUIRED`: a person merges in the Ghidra GUI. An exclusive checkout avoids the situation.
 - **The program object changes.** `add`, `checkout`, `undo_checkout` and some updates reopen the program. `program`, `currentProgram` and `flat` are rebound; models and raw objects fetched before must be fetched again.
 - **A program that is not checked out is a read-only view.** Edits made in it cannot be saved or carried into a checkout.
@@ -54,4 +60,4 @@ In the [GUI backend](gui-live.md) version control stays with the person at the G
 
 ## Verified
 
-On a real Ghidra Server 12.2 on loopback: add, checkout, edit and save, check-in (version and history), update after another client's check-in, the merge-required refusals, exclusive checkouts, undo with and without keeping, and a server stopped mid-run. Not verified: a second client in another process, very large programs, cancelling a version-control operation.
+Tests with Ghidra Server 12.2 on loopback covered adding files, checkout, editing and saving, check-in (version and history), updating after another client's check-in, merge refusals, exclusive checkouts and a server stopped mid-run. They also covered undoing a checkout with and without a saved copy, and cancelling `undo_checkout()` before and after the program was released. Testing did not cover a second client in another process or very large programs.

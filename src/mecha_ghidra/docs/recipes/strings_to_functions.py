@@ -6,5 +6,5 @@ pattern = r"error|fail|invalid|http|%s"  # case-insensitive regex
 table = []
 for string in db.strings(pattern, xrefs=True, limit=200):
     users = sorted({x.function for x in string.xrefs if x.function})
-    table.append({"address": hex(string.address), "value": string.value[:120], "used_by": users})
+    table.append({"address": db.address(string), "value": string.value[:120], "used_by": users})
 table

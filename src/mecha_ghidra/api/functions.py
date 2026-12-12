@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
 from mecha_ghidra.api.models import Instruction, String, Variable, Xref
-from mecha_ghidra.api.refs import Ref, address_to_int, to_address, to_function
+from mecha_ghidra.api.refs import Ref, address_to_int, check_write_address, checked_raw, to_address, to_function
 from mecha_ghidra.errors import MechaError
 
 if TYPE_CHECKING:
@@ -29,6 +29,11 @@ def count_functions(program: Any) -> int:
     return int(manager.getFunctionCount()) - external
 
 
+def _namespace(raw: Any) -> str | None:
+    parent = raw.getParentNamespace()
+    return None if parent is None or parent.isGlobal() else str(parent.getName(True))
+
+
 class Function:
     """A function.  Fields are read live from Ghidra, so they stay correct after a rename."""
 
@@ -43,7 +48,7 @@ class Function:
     def raw(self) -> Any:
         # A Function can survive the snippet that borrowed its program.
         self._db._context.check_cancelled()
-        return self._raw
+        return checked_raw(self._db._context.program, self._raw)
 
     # ---- fields
     @property
@@ -53,7 +58,7 @@ class Function:
 
     @property
     def address(self) -> int | str:
-        """Entry point (an int; Ghidra's text for an external function)."""
+        """Entry point as an int, or Ghidra's text for an address with a space name."""
         return address_to_int(self.raw.getEntryPoint())
 
     @property
@@ -69,8 +74,7 @@ class Function:
     @property
     def namespace(self) -> str | None:
         """Parent namespace or class (``Foo::Bar``), or None in the global namespace."""
-        parent = self.raw.getParentNamespace()
-        return None if parent is None or parent.isGlobal() else str(parent.getName(True))
+        return _namespace(self.raw)
 
     @property
     def is_thunk(self) -> bool:
@@ -146,14 +150,16 @@ class Function:
 
     def set_signature(self, c_prototype: str) -> None:
         """Apply a C prototype such as ``int parse(char *buf, int len)``; the name in it also renames."""
-        from ghidra.app.cmd.function import ApplyFunctionSignatureCmd
+        from ghidra.app.cmd.function import ApplyFunctionSignatureCmd, FunctionRenameOption
         from ghidra.app.util.parser import FunctionSignatureParser
+        from ghidra.program.model.data import DataTypeConflictHandler
         from ghidra.program.model.symbol import SourceType
 
         program = self._db._context.program
         parser = FunctionSignatureParser(program.getDataTypeManager(), None)
+        raw = self.raw
         try:
-            definition = parser.parse(self.raw.getSignature(), c_prototype.strip().rstrip(";"))
+            definition = parser.parse(raw.getSignature(), c_prototype.strip().rstrip(";"))
         except Exception as exc:
             raise MechaError(
                 "BAD_SIGNATURE",
@@ -162,7 +168,16 @@ class Function:
             ) from exc
 
         def apply() -> None:
-            command = ApplyFunctionSignatureCmd(self.raw.getEntryPoint(), definition, SourceType.USER_DEFINED)
+            # The short constructor only renames a function that still has its default name.
+            command = ApplyFunctionSignatureCmd(
+                self.raw.getEntryPoint(),
+                definition,
+                SourceType.USER_DEFINED,
+                False,
+                False,
+                DataTypeConflictHandler.DEFAULT_HANDLER,
+                FunctionRenameOption.RENAME,
+            )
             if not command.applyTo(program):
                 raise MechaError("BAD_SIGNATURE", str(command.getStatusMsg()))
 
@@ -187,8 +202,8 @@ class Function:
         context = self._db._context
         program = context.program
         # Decompile before the transaction: a write section must stay short (and, in the GUI, runs on Swing).
-        high = self._db._high_function(self.raw)
         seen = int(program.getModificationNumber())
+        high = self._db._high_function(self.raw)
         symbol = next((s for s in high.getLocalSymbolMap().getSymbols() if str(s.getName()) == name), None)
         if symbol is None:
             names = sorted(str(s.getName()) for s in high.getLocalSymbolMap().getSymbols())
@@ -200,6 +215,7 @@ class Function:
         data_type = None if c_type is None else self._db.types._parse_type(c_type)
 
         def apply() -> None:
+            checked_raw(program, self._raw)
             if int(program.getModificationNumber()) != seen:
                 raise MechaError(
                     "PROGRAM_CHANGED",
@@ -213,18 +229,21 @@ class Function:
 
     # ---- plumbing
     def to_wire(self) -> dict[str, Any]:
-        address = self.address
+        # Validate once for this conversion. A later call must see edits and Undo.
+        raw = self.raw
+        address = address_to_int(raw.getEntryPoint())
         wire: dict[str, Any] = {
-            "name": self.name,
+            "name": str(raw.getName()),
             "address": hex(address) if isinstance(address, int) else address,
-            "size": self.size,
-            "signature": self.signature,
+            "size": int(raw.getBody().getNumAddresses()),
+            "signature": str(raw.getPrototypeString(False, False)),
         }
-        if self.namespace:
-            wire["namespace"] = self.namespace
-        if self.is_thunk:
+        namespace = _namespace(raw)
+        if namespace:
+            wire["namespace"] = namespace
+        if raw.isThunk():
             wire["is_thunk"] = True
-        if self.is_external:
+        if raw.isExternal():
             wire["is_external"] = True
         return wire
 
@@ -236,7 +255,8 @@ class Function:
         return isinstance(other, Function) and self.raw.equals(other.raw)
 
     def __hash__(self) -> int:
-        return hash(str(self.raw.getEntryPoint()))
+        # Match Java equals() even when the program's image base moves.
+        return int(self.raw.hashCode())
 
 
 class Functions:
@@ -266,6 +286,8 @@ class Functions:
 
     def find(self, pattern: str, *, limit: int | None = None) -> list[Function]:
         """Functions whose name matches ``pattern`` (case-insensitive substring or regex)."""
+        if limit is not None and limit <= 0:
+            return []
         regex = compile_pattern(pattern)
         found: list[Function] = []
         for function in self:
@@ -292,16 +314,25 @@ class Functions:
         address = to_address(program, ref)
 
         def create() -> Any:
+            check_write_address(program, ref, address)
+            manager = program.getFunctionManager()
+            if manager.getFunctionAt(address) is not None:
+                raise MechaError(
+                    "CREATE_FUNCTION_FAILED",
+                    f"a function already exists at {address}",
+                    hint="Use db.function(ref) to retrieve it or db.function(ref).rename(name) to rename it.",
+                )
             if program.getListing().getInstructionAt(address) is None:
                 DisassembleCommand(address, None, True).applyTo(program, self._db._monitor())
             command = CreateFunctionCmd(address)
-            if not command.applyTo(program, self._db._monitor()):
+            # The command can report success without returning a function.
+            function = manager.getFunctionAt(address) if command.applyTo(program, self._db._monitor()) else None
+            if function is None:
                 raise MechaError(
                     "CREATE_FUNCTION_FAILED",
                     f"could not create a function at {address}: {command.getStatusMsg()}",
                     hint="The address must hold code that is not already inside another function.",
                 )
-            function = command.getFunction()
             if name:
                 function.setName(name, SourceType.USER_DEFINED)
             return function

@@ -23,6 +23,7 @@ import threading
 import zipfile
 from array import array
 from dataclasses import dataclass, field
+from functools import lru_cache
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -110,7 +111,7 @@ _API_KEYWORDS = {
     "db.disassemble": "assembly instructions disasm listing opcodes",
     "db.callgraph": "call graph call tree callers callees hierarchy",
     "db.strings": "string literals text list strings search strings",
-    "db.xrefs_to": "cross references xrefs address who calls who uses callers references to",
+    "db.xrefs_to": "cross references xrefs address who calls or uses callers references to",
     "db.xrefs_from": "cross references xrefs outgoing calls references from callees",
     "db.symbols": "labels names symbol table search symbol",
     "db.imports": "imported functions api dll library import table",
@@ -289,7 +290,7 @@ def api_entries(features: dict[str, bool] | None = None) -> list[Entry]:
             )
     for name in ("ProgramInfo", "Segment", "Symbol", "Xref", "String", "Instruction", "Variable", "DataType", "Data"):
         model = getattr(models, name)
-        names = [item for item in model.__dataclass_fields__ if item != "raw"]
+        names = [item for item in model.__dataclass_fields__ if item != "raw" and not item.startswith("_")]
         doc = inspect.cleandoc(model.__doc__ or "")
         entries.append(
             Entry(
@@ -436,8 +437,9 @@ def javadoc_entries(zip_path: Path) -> list[Entry]:
     return entries
 
 
-def _javadoc_detail(zip_path: Path, entry: Entry) -> str:
-    member, method_name = entry.source or ("", "")
+@lru_cache(maxsize=128)
+def _javadoc_detail(zip_path: Path, _version: tuple[int, int, int], member: str, method_name: str) -> str:
+    """Cache the rendered text, leaving no archive handle open between requests."""
     with zipfile.ZipFile(zip_path) as archive:
         data = json.loads(archive.read(member))
     qualified = member[4:-5].replace("/", ".")
@@ -599,7 +601,9 @@ class SearchIndex:
     def detail(self, entry: Entry) -> str:
         if entry.source is not None and self._zip is not None:
             try:
-                return _javadoc_detail(self._zip, entry)
+                stat = self._zip.stat()
+                version = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+                return _javadoc_detail(self._zip, version, *entry.source)
             except Exception:
                 return f"{entry.name}: {entry.summary}"
         return entry.detail

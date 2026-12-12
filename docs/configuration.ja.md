@@ -21,7 +21,7 @@
 | `--auth-token-env VAR` | なし | `Authorization: Bearer <VARの値>` を必須にする |
 | `--default-timeout` | 120 | `execute` のタイムアウト（秒） |
 | `--max-timeout` | 3600 | `timeout_seconds` の上限 |
-| `--reply-deadline-seconds` | 45 | この時間を超えたら `running` を返す（0なら常に待つ） |
+| `--reply-deadline-seconds` | 45 | 実行中なら `running`、実行枠が空かなければ `busy` を返す（0なら実行枠を待ち続ける） |
 | `--max-output-chars` | 24000 | 結果の大きさの既定の予算 |
 | `--ghidra-server-user`、`--ghidra-server-password-env` | なし | [共有プロジェクト](shared-projects.ja.md)のログイン |
 | `--bsim-url`、`--bsim-password-env` | なし | [BSim](bsim.ja.md)のデータベース |
@@ -41,11 +41,13 @@
 
 ## 上限と長い呼び出し
 
-`execute` は `timeout_seconds` で止まります。これとは別に、すべての呼び出しは `--reply-deadline-seconds` 以内に応答します。その時点で実行中の呼び出しは `status: "running"` と `job_id` を返し、処理は自身のタイムアウトまで続きます。停止は段階的に行います。まずGhidraのタスクモニタを取り消し、次にコードの次の行で例外を発生させ、最後にJavaのスレッドに割り込みます。それでも止まらないコード（3つとも無視するネイティブ呼び出し）は `still_running` として報告し、そのプログラムは処理が戻るまで `busy` を返します。
+`execute` の `timeout_seconds` はコードの実行時間を制限します。`--reply-deadline-seconds` は要求の受付から数えます。期限までに実行枠を確保できない場合は、コードを実行せずに `busy` を返します。0を指定すると実行枠の待ち時間に上限を設けません。期限の時点で実行中なら `status: "running"` と `job_id` を返し、処理は自身のタイムアウトまで続きます。大きな結果の変換や送信で応答の到着が遅れることがあります。
+
+停止は段階的に行います。まずGhidraのタスクモニタを取り消し、次にコードの次の行で例外を発生させ、最後にJavaのスレッドに割り込みます。それでも止まらないコード（3つとも無視するネイティブ呼び出し）は `still_running` として報告し、そのプログラムは処理が戻るまで `busy` を返します。
 
 ## プログラムと保存
 
-ヘッドレスでは、`open_program` はプロジェクトのフォルダ `/` に取り込み、`analyze` がfalseでなければ解析して保存します。`--no-autosave` を指定しない限り、プログラムは閉じるときとサーバーの終了時に保存されます。`--read-only` は `db` を通じた変更を拒否します。サーバー自身による取り込みと解析は行われます。
+ヘッドレスでは、`open_program` はプロジェクトのフォルダ `/` に取り込み、`analyze` が false でなければ書き込み可能なプログラムを解析します。チェックアウト前などで読み取り専用の未解析プログラムは、自動解析を省略して開き、`analysis="skipped"` とヒントを返します。この状態で `analyze=true` や `db.analyze()` を指定すると `READ_ONLY` になります。`--no-autosave` を指定しない限り、プログラムはオープン時の解析後、閉じるとき、サーバーの終了時に保存されます。`--read-only` は `db.analyze()` を含む `db` 経由の変更を拒否します。`open_program` に伴う取り込みと自動解析は行われます。
 
 <a id="security"></a>
 

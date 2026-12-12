@@ -17,6 +17,7 @@ from __future__ import annotations
 import contextlib
 import logging
 from collections.abc import Iterator
+from dataclasses import replace
 from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, TypeVar
@@ -27,12 +28,27 @@ from mecha_ghidra.config import Settings
 from mecha_ghidra.errors import (
     OPEN_TRANSACTION,
     PROGRAM_NOT_FOUND,
+    READ_ONLY,
     STARTUP_FAILED,
     ExecutionInterrupted,
     MechaError,
 )
 from mecha_ghidra.runtime import jvm
-from mecha_ghidra.runtime.backend import TRANSACTION_PREFIX, Capabilities, OpenSpec, ProgramHandle, TransactionOutcome
+from mecha_ghidra.runtime.backend import (
+    GZF_SHA256,
+    TRANSACTION_PREFIX,
+    CancelProbe,
+    Capabilities,
+    ImportSource,
+    LocatedProgram,
+    OpenSpec,
+    OpenTarget,
+    ProgramHandle,
+    RawLayout,
+    TransactionOutcome,
+    monitor_check,
+    undo_steps,
+)
 from mecha_ghidra.runtime.paths import file_sha256, project_files_in, resolve_import_path
 from mecha_ghidra.runtime.serialize import format_address
 
@@ -40,6 +56,7 @@ T = TypeVar("T")
 logger = logging.getLogger(__name__)
 
 MAX_PROJECT_FILES = 500
+MAX_IMPORT_MATCHES = 10
 # Keys DefaultProjectManager rewrites whenever a project is opened.
 _PROJECT_PREFERENCES = ("LastOpenedProject", "RecentProjects", "ViewedProjects", "ServerInfo")
 MAX_CARD_ENTRY_POINTS = 8
@@ -56,14 +73,27 @@ def program_is_analyzed(program: Any) -> bool:
     return bool(options.contains("Analyzed") and options.getBoolean("Analyzed", False))
 
 
-def shared_state(domain_file: Any) -> dict[str, Any] | None:
+def open_domain_program(domain_file: Any, consumer: Any, monitor: Any) -> tuple[Any, int | None]:
+    """Open a writable program or a read-only copy pinned to a known repository version."""
+    if domain_file.isVersioned() and not domain_file.isCheckedOut():
+        # getDomainObject opens DEFAULT_VERSION. Reading the latest version afterwards
+        # could label that copy with a check-in that arrived while it was opening.
+        version = int(domain_file.getLatestVersion())
+        if version <= 0:
+            raise MechaError("VERSION_UNAVAILABLE", "The repository did not supply a version to open.")
+        return domain_file.getReadOnlyDomainObject(consumer, version, monitor), version
+    return domain_file.getDomainObject(consumer, True, False, monitor), None
+
+
+def shared_state(domain_file: Any, *, view_version: int | None = None) -> dict[str, Any] | None:
     """Version-control facts of a project file, or None when it is not under version control."""
     if domain_file is None or not domain_file.isVersioned():
         return None
+    checked_out = bool(domain_file.isCheckedOut())
     state: dict[str, Any] = {
         "versioned": True,
-        "checked_out": bool(domain_file.isCheckedOut()),
-        "version": int(domain_file.getVersion()),
+        "checked_out": checked_out,
+        "version": int(domain_file.getVersion()) if checked_out or view_version is None else view_version,
         "latest_version": int(domain_file.getLatestVersion()),
     }
     if state["checked_out"]:
@@ -99,8 +129,16 @@ def describe_program(handle: ProgramHandle) -> dict[str, Any]:
         card["entry_points"] = entries
     entry = program.getOptions(program.PROGRAM_INFO)
     if entry.contains(RAW_ENTRY):
-        card["entry_point"] = str(entry.getString(RAW_ENTRY, ""))
-    shared = shared_state(handle.domain_file)
+        try:
+            layout = RawLayout(
+                int(str(entry.getString(RAW_BASE, "0")), 16), int(str(entry.getString(RAW_ENTRY, "")), 16)
+            )
+            address = layout.current_entry(program)
+            if address is not None:
+                card["entry_point"] = format_address(address)
+        except (ValueError, OverflowError):
+            logger.debug("Ignoring invalid raw layout metadata for %s", handle.key)
+    shared = shared_state(handle.domain_file, view_version=handle.view_version)
     if shared is not None:
         card["shared"] = shared
     return card
@@ -117,24 +155,53 @@ def open_transaction_info(program: Any) -> dict[str, Any] | None:
     }
 
 
+def _discard_preceding_entries(program: Any, entry: int, remaining: int) -> None:
+    while remaining:
+        # Transaction IDs are signed Java ints and can wrap.
+        entry = entry - 1 if entry != -(1 << 31) else (1 << 31) - 1
+        try:
+            program.endTransaction(entry, False)
+        except Exception as exc:
+            from java.lang import IllegalStateException
+
+            # Already-ended children leave holes in the entry list. Any other
+            # error (including reaching its beginning) must stop recovery.
+            if not isinstance(exc, IllegalStateException) or not str(exc.getMessage()).startswith(
+                "Attempted to end Transaction more than once:"
+            ):
+                raise
+        else:
+            remaining -= 1
+
+
 def rollback_open_transaction(program: Any) -> list[str]:
     """End every open entry of the current transaction without committing.
 
-    ``startTransaction`` returns the index of its entry within the current
-    transaction, so a transaction whose id was lost can still be ended by
-    trying the indexes in turn.
+    Ghidra's TransactionInfo.getID() identifies the database transaction, not
+    an entry. DomainObjectDBTransaction assigns consecutive entry IDs from a
+    JVM-wide base. Hold one new entry open while walking its predecessors so
+    that the transaction cannot finish and be replaced during recovery.
     """
     info = program.getCurrentTransactionInfo()
     if info is None:
         return []
+    if program.getSynchronizedDomainObjects() is not None:
+        raise MechaError(OPEN_TRANSACTION, "Cannot discard a transaction shared by multiple domain objects.")
     names = [str(name) for name in info.getOpenSubTransactions()]
-    for index in range(4096):
-        if program.getCurrentTransactionInfo() is None:
-            break
+    try:
+        anchor = program.startTransaction("Recover open transaction")
+        same_transaction = False
         try:
-            program.endTransaction(index, False)
-        except Exception:
-            continue
+            same_transaction = program.getCurrentTransactionInfo() == info
+            if same_transaction:
+                _discard_preceding_entries(program, int(anchor), len(names))
+        finally:
+            # If the original transaction has gone away, do not abort its replacement.
+            program.endTransaction(anchor, not same_transaction)
+    except Exception as exc:
+        raise MechaError(OPEN_TRANSACTION, f"Could not discard the open transaction ({exc}).") from exc
+    if not same_transaction or program.getCurrentTransactionInfo() is not None or str(info.getStatus()) != "ABORTED":
+        raise MechaError(OPEN_TRANSACTION, "Could not confirm that the original transaction was rolled back.")
     return names
 
 
@@ -145,19 +212,27 @@ def undo_marker(program: Any) -> tuple[int, str]:
 def run_transaction(program: Any, description: str, fn: Callable[[], T]) -> tuple[T, TransactionOutcome]:
     """Explicit start/end: ``program.withTransaction`` commits even when the callback throws."""
     transaction = program.startTransaction(description)
-    info = program.getCurrentTransactionInfo()
     succeeded = False
     try:
+        info = program.getCurrentTransactionInfo()
         result = fn()
         succeeded = True
     finally:
         program.endTransaction(transaction, succeeded)
-    committed = info is not None and str(info.getStatus()) == "COMMITTED"
-    changed = info is not None and bool(info.hasCommittedDBTransaction())
-    return result, TransactionOutcome(committed=committed, changed=changed)
+    status = str(info.getStatus()) if info is not None else "UNKNOWN"
+    if status != "COMMITTED":
+        raise MechaError(
+            "TRANSACTION_NOT_COMMITTED",
+            f"The transaction {description!r} did not commit (status {status}).",
+            hint="Check for an aborted or unclosed nested transaction and verify the program before retrying.",
+            details={"transaction": description, "status": status},
+        )
+    return result, TransactionOutcome(committed=True, changed=bool(info.hasCommittedDBTransaction()))
 
 
-def undo_mecha_steps(program: Any, steps: int) -> list[str]:
+def undo_mecha_steps(
+    program: Any, steps: int, *, cancel: CancelProbe | None = None, completed: list[str] | None = None
+) -> list[str]:
     """Undo up to ``steps`` steps, refusing anything this server did not name."""
     if program.getCurrentTransactionInfo() is not None:
         raise MechaError(
@@ -165,25 +240,18 @@ def undo_mecha_steps(program: Any, steps: int) -> list[str]:
             "cannot undo while a transaction is open",
             hint="End the open transaction first (see open_transaction in the last result).",
         )
-    undone: list[str] = []
-    for _ in range(max(0, steps)):
-        if not program.canUndo():
-            break
-        name = str(program.getUndoName())
-        if not name.startswith(TRANSACTION_PREFIX):
-            if undone:
-                break
-            raise MechaError(
-                "UNDO_REFUSED",
-                f"the next undo step is {name!r}, which was not made through a db write method",
-                hint="db.undo() only undoes 'Mecha: ...' steps. A raw transaction of your own can be undone with program.undo().",
-            )
-        program.undo()
-        undone.append(name[len(TRANSACTION_PREFIX) :])
-    return undone
+
+    def refusal(name: str) -> MechaError:
+        return MechaError(
+            "UNDO_REFUSED",
+            f"the next undo step is {name!r}, which was not made through a db write method",
+            hint="db.undo() only undoes 'Mecha: ...' steps. A raw transaction of your own can be undone with program.undo().",
+        )
+
+    return undo_steps(program, steps, cancel=cancel, completed=completed, refusal=refusal)
 
 
-def analyze_program(program: Any, monitor: Any) -> None:
+def analyze_program(program: Any, monitor: Any) -> bool:
     """Auto-analysis in one transaction; a cancelled run is rolled back and never marked analysed."""
     from ghidra.app.script import GhidraScriptUtil
     from ghidra.program.flatapi import FlatProgramAPI
@@ -199,7 +267,8 @@ def analyze_program(program: Any, monitor: Any) -> None:
     # Script-based analyzers (e.g. the Windows resource analyzer) need the OSGi bundle host.
     GhidraScriptUtil.acquireBundleHostReference()
     try:
-        run_transaction(program, TRANSACTION_PREFIX + "auto analysis", analyze)
+        _, outcome = run_transaction(program, TRANSACTION_PREFIX + "auto analysis", analyze)
+        return outcome.changed
     finally:
         GhidraScriptUtil.releaseBundleHostReference()
 
@@ -336,7 +405,7 @@ class HeadlessBackend:
             files.append(entry)
         return files
 
-    def locate(self, spec: OpenSpec) -> str | None:
+    def locate(self, spec: OpenSpec, *, check_cancelled: Callable[[], None] | None = None) -> OpenTarget:
         path = spec.path.strip()
         data = self._project_data()
         loader_format = None
@@ -354,39 +423,50 @@ class HeadlessBackend:
             if loader_format is None:
                 raise MechaError("IMPORT_FAILED", f"unknown loader {spec.loader!r}")
 
+        has_layout = spec.image_base is not None or spec.entry_point is not None
+
         def matches_options(metadata: Any, *, file_import: bool = False) -> bool:
-            if file_import or spec.image_base is not None or spec.entry_point is not None:
+            # Restoring a GZF preserves the embedded executable format and layout.
+            packed = metadata.get(GZF_SHA256) is not None
+            if loader_format:
+                if packed and spec.loader != "GzfLoader":
+                    return False
+                if not packed and str(metadata.get("Executable Format")) != loader_format:
+                    return False
+            if has_layout or (file_import and not packed):
                 if metadata.get(RAW_ENTRY) != (hex(spec.entry_point) if spec.entry_point is not None else None):
                     return False
-                recorded_base = metadata.get(RAW_BASE)
-                if spec.image_base is not None and recorded_base is None:
+                raw = str(metadata.get("Executable Format")) == "Raw Binary"
+                if not raw and has_layout:
                     return False
+                recorded_base = metadata.get(RAW_BASE)
+                if raw and recorded_base is None:
+                    # A default BinaryLoader import has no layout options. Only treat
+                    # such an image as based at zero when its mapping starts there.
+                    minimum = str(metadata.get("Minimum Address")).rsplit(":", 1)[-1].removeprefix("0x")
+                    if not minimum or minimum.strip("0"):
+                        return False
                 if str(recorded_base or "0x0") != hex(spec.image_base or 0):
                     return False
-                if (spec.image_base is not None or spec.entry_point is not None) and str(
-                    metadata.get("Executable Format")
-                ) != "Raw Binary":
-                    return False
-            return (
-                (not spec.language or str(metadata.get("Language ID")).split(" ", 1)[0] == spec.language)
-                and (not spec.compiler or str(metadata.get("Compiler ID")) == spec.compiler)
-                and (not loader_format or str(metadata.get("Executable Format")) == loader_format)
+            return (not spec.language or str(metadata.get("Language ID")).split(" ", 1)[0] == spec.language) and (
+                not spec.compiler or str(metadata.get("Compiler ID")) == spec.compiler
             )
 
-        def project_path(item: Any) -> str:
-            if (
-                spec.language
-                or spec.compiler
-                or spec.loader
-                or spec.image_base is not None
-                or spec.entry_point is not None
-            ) and not matches_options(item.getMetadata()):
+        layout = RawLayout(spec.image_base or 0, spec.entry_point)
+
+        def project_path(item: Any) -> LocatedProgram:
+            target = LocatedProgram.capture(item)
+            if (spec.language or spec.compiler or spec.loader or has_layout) and not matches_options(
+                item.getMetadata()
+            ):
                 raise MechaError(
                     "IMPORT_OPTIONS_MISMATCH",
                     f"{item.getPathname()} was imported with different options",
                     hint="Pass the original binary's filesystem path to import with these options.",
                 )
-            return str(item.getPathname())
+            if has_layout:
+                return replace(target, layout=layout)
+            return target
 
         local = Path(path).expanduser()
         project_name = path.replace("\\", "/")
@@ -394,19 +474,36 @@ class HeadlessBackend:
             existing = data.getFile("/" + project_name.lstrip("/"))
             if existing is not None:
                 return project_path(existing)
-        candidates = project_files_in(data.getRootFolder())
+        candidates = project_files_in(data.getRootFolder(), check_cancelled=check_cancelled)
         if not local.exists() and "/" not in path and "\\" not in path:
             named = [item for item in candidates if str(item.getName()) == path]
             if len(named) == 1:
                 return project_path(named[0])
-        digest = file_sha256(resolve_import_path(path, self.settings.import_roots))
+        source = resolve_import_path(path, self.settings.import_roots)
+        digest = file_sha256(source, check_cancelled=check_cancelled)
+        matches = []
         for item in candidates:
             if str(item.getContentType()) != PROGRAM_CONTENT_TYPE:
                 continue
+            target = LocatedProgram.capture(item)
             metadata = item.getMetadata()
-            if str(metadata.get("Executable SHA256")) == digest and matches_options(metadata, file_import=True):
-                return str(item.getPathname())
-        return None
+            candidate = target.match_source(metadata, digest)
+            if candidate is not None and matches_options(metadata, file_import=True):
+                if str(metadata.get("Executable Format")) == "Raw Binary" and (
+                    has_layout or candidate.archive_sha256 is None
+                ):
+                    candidate = replace(candidate, layout=layout)
+                matches.append(candidate)
+                if len(matches) == MAX_IMPORT_MATCHES:
+                    break
+        if len(matches) > 1:
+            raise MechaError(
+                "AMBIGUOUS_IMPORT",
+                "Multiple project programs match the file and import options.",
+                hint="Use open_program with the exact project path of the copy you want.",
+                details={"candidates": sorted(item.key for item in matches)},
+            )
+        return matches[0] if matches else ImportSource(source, digest)
 
     def _other_architectures(self, path: Path, chosen: str) -> list[str]:
         """Preferred load specs the loader did not pick (the other slices of a universal binary)."""
@@ -433,9 +530,10 @@ class HeadlessBackend:
         finally:
             provider.close()
 
-    def _import(self, path: Path, spec: OpenSpec, monitor: Any) -> Any:
+    def _import(self, source: ImportSource, spec: OpenSpec, monitor: Any) -> tuple[Any, LocatedProgram]:
         import pyghidra
 
+        path = source.path
         builder = (
             pyghidra.program_loader().project(self.project).projectFolderPath("/").source(str(path)).monitor(monitor)
         )
@@ -457,17 +555,40 @@ class HeadlessBackend:
             loaded = results.getPrimary()
             if loaded is None:
                 raise MechaError("IMPORT_FAILED", f"Ghidra produced no program for {path.name}")
-            if spec.image_base is not None or spec.entry_point is not None:
-                program = loaded.getDomainObject()
-                if str(program.getExecutableFormat()) != "Raw Binary":
+            # GZF restores an existing database, including the *original*
+            # executable's digest. Verify the archive and executable separately.
+            program = loaded.getDomainObject()
+            digest = program.getExecutableSHA256()
+            executable_sha256 = str(digest) if digest is not None else None
+            packed = path.suffix.lower() == ".gzf" and (
+                spec.loader == "GzfLoader" or (spec.loader is None and executable_sha256 != source.sha256)
+            )
+            # Some loaders set the digest before copying the bytes. Check the
+            # source again after load and before saving anything to the project.
+            try:
+                current_sha256 = file_sha256(path, check_cancelled=monitor_check(monitor))
+            except OSError:
+                current_sha256 = None
+            if current_sha256 != source.sha256 or (not packed and executable_sha256 != source.sha256):
+                raise MechaError(
+                    "PROGRAM_CHANGED",
+                    f"Could not verify {path.name} against the file matched during lookup.",
+                    hint="Wait for the file to finish updating, then retry open_program.",
+                )
+            configure_layout = spec.image_base is not None or spec.entry_point is not None
+            if packed or configure_layout:
+                if configure_layout and str(program.getExecutableFormat()) != "Raw Binary":
                     raise MechaError("IMPORT_FAILED", "image_base and entry_point require the raw BinaryLoader")
-                tx = program.startTransaction("Configure raw import")
+                tx = program.startTransaction("Configure import")
                 commit = False
                 try:
                     options = program.getOptions(program.PROGRAM_INFO)
+                    if packed:
+                        options.setString(GZF_SHA256, source.sha256)
                     if spec.image_base is not None:
                         program.setImageBase(to_address(program, spec.image_base), True)
-                    options.setString(RAW_BASE, hex(spec.image_base or 0))
+                    if configure_layout:
+                        options.setString(RAW_BASE, hex(spec.image_base or 0))
                     if spec.entry_point is not None:
                         address = to_address(program, spec.entry_point)
                         if not program.getMemory().contains(address):
@@ -477,62 +598,94 @@ class HeadlessBackend:
                     commit = True
                 finally:
                     program.endTransaction(tx, commit)
-            return loaded.save(monitor)
+            domain_file = loaded.save(monitor)
+            target = LocatedProgram.capture(domain_file, sha256=executable_sha256)
+            if packed:
+                target = replace(target, archive_sha256=source.sha256)
+            return domain_file, target
         finally:
             results.close()
 
     def open_program(self, spec: OpenSpec, monitor: Any, phase: Callable[[str], None]) -> ProgramHandle:
+        target = self.locate(spec, check_cancelled=monitor_check(monitor))
+        return self.open_located(spec, target, monitor, phase)
+
+    def open_located(
+        self, spec: OpenSpec, target: OpenTarget, monitor: Any, phase: Callable[[str], None]
+    ) -> ProgramHandle:
         from java.lang import Object
 
-        key = self.locate(spec)
-        imported = False
-        notes: dict[str, Any] = {}
-        if key is None:
+        source_path = None
+        if isinstance(target, ImportSource):
             phase("importing")
-            path = resolve_import_path(spec.path, self.settings.import_roots)
-            domain_file = self._import(path, spec, monitor)
-            imported = True
+            source_path = target.path
+            domain_file, target = self._import(target, spec, monitor)
         else:
-            domain_file = self._project_data().getFile(key)
+            domain_file = self._project_data().getFile(target.key)
+            if domain_file is None:
+                raise MechaError(PROGRAM_NOT_FOUND, f"{target.key} is no longer in the project")
+            target.require_file(domain_file)
         if str(domain_file.getContentType()) != PROGRAM_CONTENT_TYPE:
             raise MechaError(
                 PROGRAM_NOT_FOUND, f"{domain_file.getPathname()} is a {domain_file.getContentType()}, not a program"
             )
         phase("opening")
         consumer = Object()
-        program = domain_file.getDomainObject(consumer, True, False, monitor)
-        if imported:
-            try:
-                others = self._other_architectures(path, str(program.getLanguageID()))
-            except Exception:
-                others = []
-            if others:
-                notes["other_architectures"] = others
-                notes["architecture_note"] = (
-                    f"The file holds several architectures; {program.getLanguageID()} was loaded. "
-                    "Pass language=<id> to open_program for another one."
-                )
-        return ProgramHandle(
-            key=str(domain_file.getPathname()),
-            name=str(domain_file.getName()),
-            program=program,
-            consumer=consumer,
-            domain_file=domain_file,
-            imported=imported,
-            notes=notes,
-        )
+        program, view_version = open_domain_program(domain_file, consumer, monitor)
+        try:
+            handle = ProgramHandle(
+                key=target.key,
+                name=str(domain_file.getName()),
+                program=program,
+                consumer=consumer,
+                domain_file=domain_file,
+                imported=source_path is not None,
+            )
+            handle.view_version = view_version
+            handle.pin_domain_file()
+            target.require_identity(domain_file)
+            target.require_identity(program.getDomainFile())
+            target.require_program(program)
+            if source_path is not None:
+                try:
+                    others = self._other_architectures(source_path, str(program.getLanguageID()))
+                except Exception:
+                    others = []
+                if others:
+                    handle.notes["other_architectures"] = others
+                    handle.notes["architecture_note"] = (
+                        f"The file holds several architectures; {program.getLanguageID()} was loaded. "
+                        "Pass language=<id> to open_program for another one."
+                    )
+            handle.require_domain_file()
+            return handle
+        except BaseException:
+            program.release(consumer)
+            raise
 
     def is_open(self, handle: ProgramHandle) -> bool:
-        return not handle.program.isClosed()
+        return not handle.program.isClosed() and handle.matches_domain_file()
 
-    def analyze(self, handle: ProgramHandle, monitor: Any, *, force: bool = False) -> None:
+    def analyze(self, handle: ProgramHandle, monitor: Any, *, force: bool = False) -> bool:
+        handle.require_domain_file()
         if program_is_analyzed(handle.program) and not force:
-            return
-        analyze_program(handle.program, monitor or jvm.new_monitor(self.settings.max_timeout))
+            return False
+        if handle.view_version is not None or not handle.program.canSave():
+            raise MechaError(
+                READ_ONLY,
+                f"Analysis skipped because {handle.name} cannot be saved.",
+                hint=(
+                    "Check out the file before analysis. In a shared project use db.shared.checkout(), then db.analyze()."
+                    if handle.view_version is not None
+                    else "Open a writable copy to run analysis."
+                ),
+            )
+        return analyze_program(handle.program, monitor or jvm.new_monitor(self.settings.max_timeout))
 
     def save(self, handle: ProgramHandle, monitor: Any) -> None:
         from ghidra.util.task import TaskMonitor
 
+        handle.require_domain_file()
         program = handle.program
         if not program.isChanged():
             return
@@ -552,7 +705,7 @@ class HeadlessBackend:
 
     def close(self, handle: ProgramHandle, *, save: bool) -> None:
         program = handle.program
-        if not program.isClosed():
+        if not program.isClosed() and program.isUsedBy(handle.consumer):
             if save:
                 self.save(handle, None)
             program.release(handle.consumer)
@@ -614,6 +767,7 @@ class HeadlessBackend:
     # ------------------------------------------------------------------ writes
 
     def transact(self, handle: ProgramHandle, description: str, fn: Callable[[], T]) -> tuple[T, TransactionOutcome]:
+        handle.require_domain_file()
         return run_transaction(handle.program, description, fn)
 
     def open_transaction(self, handle: ProgramHandle) -> dict[str, Any] | None:
@@ -622,8 +776,16 @@ class HeadlessBackend:
     def rollback_open_transaction(self, handle: ProgramHandle) -> list[str]:
         return rollback_open_transaction(handle.program)
 
-    def undo(self, handle: ProgramHandle, steps: int) -> list[str]:
-        return undo_mecha_steps(handle.program, steps)
+    def undo(
+        self,
+        handle: ProgramHandle,
+        steps: int,
+        *,
+        cancel: CancelProbe | None = None,
+        completed: list[str] | None = None,
+    ) -> list[str]:
+        handle.require_domain_file()
+        return undo_mecha_steps(handle.program, steps, cancel=cancel, completed=completed)
 
     def undo_marker(self, handle: ProgramHandle) -> Any:
         return undo_marker(handle.program)
@@ -633,6 +795,7 @@ __all__ = [
     "HeadlessBackend",
     "analyze_program",
     "describe_program",
+    "open_domain_program",
     "open_transaction_info",
     "preserved_project_preferences",
     "program_is_analyzed",

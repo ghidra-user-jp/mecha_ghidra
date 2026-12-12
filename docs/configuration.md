@@ -21,7 +21,7 @@ Everything is a command-line option; `mecha_ghidra --help` lists them. The only 
 | `--auth-token-env VAR` | none | Require `Authorization: Bearer <value of VAR>` |
 | `--default-timeout` | 120 | `execute` timeout in seconds |
 | `--max-timeout` | 3600 | Upper bound for `timeout_seconds` |
-| `--reply-deadline-seconds` | 45 | Answer `running` after this long (0: always wait) |
+| `--reply-deadline-seconds` | 45 | Return `running` for active work or `busy` when waiting for a worker (0 waits indefinitely for a worker) |
 | `--max-output-chars` | 24000 | Default result budget |
 | `--ghidra-server-user`, `--ghidra-server-password-env` | none | [Shared project](shared-projects.md) login |
 | `--bsim-url`, `--bsim-password-env` | none | [BSim](bsim.md) database |
@@ -41,11 +41,13 @@ Only loopback `Host` and `Origin` values are accepted unless `--host` is a speci
 
 ## Limits and long calls
 
-`execute` stops at `timeout_seconds`. Independently, every call must answer within `--reply-deadline-seconds`: one that is still running answers `status: "running"` with a `job_id`, and the work continues until its own timeout. Stopping works in steps: Ghidra's task monitor is cancelled, then an exception is raised at the next line of the code, then the Java thread is interrupted. Code that still does not stop (a native call that ignores all three) is reported as `still_running`, and the program answers `busy` until it returns.
+`timeout_seconds` limits how long the code runs. `--reply-deadline-seconds` starts when the server accepts the request. If `execute` cannot get a worker by that deadline, it returns `busy` without running the code. A value of 0 lets it wait indefinitely for a worker. A call still running at the deadline returns `status: "running"` with a `job_id` and continues until its own timeout. Encoding and sending large results may delay delivery of the reply.
+
+To stop execution, the server cancels Ghidra’s task monitor, raises an exception at the next line of code, then interrupts the Java thread. Code that still does not stop (a native call that ignores all three) is reported as `still_running`, and the program answers `busy` until it returns.
 
 ## Programs and saving
 
-Headless, `open_program` imports into the project folder `/`, analyses unless `analyze` is false, and saves. Programs are saved when closed and when the server stops unless `--no-autosave` is given. `--read-only` refuses changes made through `db`; the server itself may still import and analyse.
+In headless mode, `open_program` imports into the project folder `/` and analyses writable programs unless `analyze` is false. A read-only program, including a version that has yet to be checked out, opens with `analysis="skipped"` and a hint if it still needs analysis. Asking explicitly for analysis on that program with `analyze=true` or `db.analyze()` returns `READ_ONLY`. Programs are saved after analysis on open, when closed and when the server stops unless `--no-autosave` is given. `--read-only` refuses changes made through `db`, including explicit calls to `db.analyze()`. The server can still import and analyse as part of `open_program`.
 
 <a id="security"></a>
 

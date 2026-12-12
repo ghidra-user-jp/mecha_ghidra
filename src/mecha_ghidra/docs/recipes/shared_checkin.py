@@ -8,7 +8,7 @@ Headless Ghidra cannot merge, so the exclusive checkout is the safe one.
 status = db.shared.status()
 if not status["versioned"]:
     db.save()
-    status = db.shared.add("first version")  # shares a private file; it is not checked out afterwards
+    status = db.shared.add("first version")  # another consumer may keep the file checked out
 if not status["checked_out"]:
     status = db.shared.checkout(exclusive=True)
 db.set_comment(db.info.min_address, "reviewed", kind="plate")  # ... the edits ...

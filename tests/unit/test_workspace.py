@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from mecha_ghidra.config import Settings
-from mecha_ghidra.errors import MechaError
+from mecha_ghidra.errors import ExecutionInterrupted, MechaError
 from mecha_ghidra.runtime.backend import Capabilities, OpenSpec
 from mecha_ghidra.runtime.jobs import Job, JobRegistry
 from mecha_ghidra.runtime.session import Workspace
@@ -58,7 +58,8 @@ def test_cancelling_an_analysis(settings):
     try:
         job = workspace.start_open(OpenSpec(path="/bin/slow.exe"))
         assert wait_until(lambda: job.phase == "analyzing")
-        session = workspace.resolve(None)
+        assert workspace.list()["current"] is None
+        session = workspace.resolve("/slow.exe")
         assert session.busy_with()["kind"] == "open_program"
         job.cancel("cancelled")
         assert job.done.wait(10)
@@ -144,6 +145,58 @@ def test_a_forgotten_program_ends_its_decompiler(workspace, backend):
     with pytest.raises(MechaError):
         workspace.resolve(None)
     assert wait_until(lambda: disposed == [True])
+
+
+def test_closed_session_releases_variables_even_while_results_are_retained(workspace, session, run):
+    import gc
+    import weakref
+
+    assert run("class Data: pass\nlarge = Data()")["status"] == "ok"
+    ref = weakref.ref(session.namespace["large"])
+    assert workspace.close(None, False)["status"] == "ok"
+    gc.collect()
+    assert ref() is None
+    assert not session.namespaces
+
+
+def test_close_cannot_affect_a_replacement_at_the_same_path(workspace):
+    open_program(workspace)
+    old = workspace.select(None)
+    workspace.close(None, False)
+    open_program(workspace)
+    new = workspace.resolve(None)
+    assert new is not old.session
+    with pytest.raises(MechaError, match="PROGRAM_NOT_OPEN"):
+        workspace.close_session(old, False, None)
+    assert workspace.resolve(None) is new
+
+
+def test_first_client_cannot_claim_a_program_being_discarded(workspace, backend, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    open_program(workspace, "/a")
+    open_program(workspace, "/b")
+    started, release = threading.Event(), threading.Event()
+    close = backend.close
+
+    def waiting(handle, *, save):
+        started.set()
+        assert release.wait(5)
+        close(handle, save=save)
+
+    monkeypatch.setattr(backend, "close", waiting)
+    with ThreadPoolExecutor() as pool:
+        closing = pool.submit(workspace.close, None, False, "client-a")
+        try:
+            assert started.wait(3)
+            with pytest.raises(MechaError, match="BUSY"):
+                workspace.resolve(None, "client-b")
+            assert workspace.resolve("/a", "client-b").key == "/a"
+            assert workspace.visible_keys("client-b") == ["/a"]
+        finally:
+            release.set()
+        assert closing.result(timeout=5)["closed"] == "/b"
 
 
 def test_a_departed_client_closes_what_it_opened_and_leaves_the_servers_own_programs(workspace, backend):
@@ -233,6 +286,7 @@ def test_import_lookup_reaches_files_beyond_the_listing_limit(tmp_path, monkeypa
     def project_file(index):
         return SimpleNamespace(
             getName=lambda: f"file{index}",
+            getFileID=lambda: str(index),
             getPathname=lambda: f"/nested/file{index}",
             getContentType=lambda: "Program",
             isVersioned=lambda: False,
@@ -250,6 +304,64 @@ def test_import_lookup_reaches_files_beyond_the_listing_limit(tmp_path, monkeypa
     monkeypatch.setattr(gui, "_tabs", set)
     for backend in (headless, gui):
         assert len(backend.project_files()) == MAX_PROJECT_FILES
-        assert backend.locate(OpenSpec(str(binary))) == files[-1].getPathname()
+        assert backend.locate(OpenSpec(str(binary))).key == files[-1].getPathname()
         with pytest.raises(MechaError, match="PROGRAM_NOT_FOUND"):
             backend.locate(OpenSpec("/wrong/file0"))
+
+
+def test_cancel_stops_hashing_before_the_next_chunk():
+    from io import BytesIO
+    from unittest.mock import Mock
+
+    from mecha_ghidra.runtime.paths import file_sha256
+
+    stream = BytesIO(bytes(3 << 20))
+    path = Mock()
+    path.open.return_value = stream
+    offsets = []
+
+    def cancel():
+        offsets.append(stream.tell())
+        if stream.tell():
+            raise ExecutionInterrupted()
+
+    with pytest.raises(ExecutionInterrupted):
+        file_sha256(path, check_cancelled=cancel)
+    assert offsets == [0, 1 << 20]
+
+
+@pytest.mark.parametrize("gui", [False, True])
+def test_cancel_stops_looking_for_duplicate_imports(workspace, backend, tmp_path, monkeypatch, gui):
+    from types import SimpleNamespace
+
+    from mecha_ghidra.gui.backend import GuiBackend
+    from mecha_ghidra.runtime.headless import HeadlessBackend
+    from mecha_ghidra.runtime.paths import file_sha256
+
+    binary = tmp_path / "duplicate.bin"
+    binary.write_bytes(b"content")
+    digest = file_sha256(binary)
+    seen = []
+    job = Job("open_program", None, owner="client")
+
+    def metadata():
+        seen.append(True)
+        job.cancel()
+        return {"Executable SHA256": digest}
+
+    item = SimpleNamespace(
+        getContentType=lambda: "Program", getPathname=lambda: "/copy", getFileID=lambda: "id", getMetadata=metadata
+    )
+    folder = SimpleNamespace(getFiles=lambda: [item] * 90, getFolders=list)
+    data = SimpleNamespace(getRootFolder=lambda: folder, getFile=lambda _: None)
+    project = SimpleNamespace(getProjectData=lambda: data)
+    if gui:
+        lookup = GuiBackend(Settings(backend="gui", project_location=tmp_path / "project.gpr"))
+        monkeypatch.setattr(lookup, "_active", lambda: project)
+    else:
+        lookup = HeadlessBackend(Settings())
+        lookup.project = project
+    monkeypatch.setattr(backend, "locate", lookup.locate)
+    workspace.start_open(OpenSpec(str(binary)), job)
+    assert job.done.wait(5) and job.result["status"] == "cancelled"
+    assert len(seen) == 1 and not workspace._selected_at

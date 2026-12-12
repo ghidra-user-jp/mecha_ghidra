@@ -23,26 +23,27 @@ NOTES: dict[str, str] = {
     "Database.strings": "pattern: case-insensitive substring or regex",
     "Database.xrefs_to": "call sites of a function or import; users of a string or data",
     "Database.xrefs_from": "calls and data uses made by a function or address",
-    "Database.callgraph": "direction: 'callees' or 'callers'",
+    "Database.callgraph": "'callees' or 'callers', duplicate names use name@address",
+    "Database.read_int": "requires the full width, use db.bytes for partial reads",
     "Database.search_bytes": "'48 8b ?? 05'",
     "Database.search_text": "raw memory, UTF-8 and UTF-16: finds Go/Rust strings",
     "Database.set_comment": "kind: eol, pre, post, plate, repeatable",
-    "Database.write": "one transaction, rolled back if fn raises; keep it short, no decompile inside",
+    "Database.write": "one program, rolls back if fn raises. No decompile, iterator or async result",
     "Database.undo": "undoes steps made through db only",
     "Database.rollback_open_transaction": "recovers from a raw startTransaction that was never ended",
     "Database.save": "writes the program to the project",
     "Database.analyze": "headless backend only",
     "Function.variables": "decompiler names: param_1, local_10, iVar1",
     "Function.high_function": "Ghidra HighFunction: pcode ops, varnodes, call arguments",
-    "Function.set_signature": "'int f(char *s, int n)'",
+    "Function.set_signature": "'int f(char *s, int n)' also renames the function to f",
     "Types.parse_c": "defines structs, unions, enums, typedefs from C source",
     "Types.apply": "lays a type over the bytes at ref",
     "Gui.context": "what the user looks at: tool, program, address, function, selection, open dialogs",
     "Gui.show": "moves the user's listing to ref",
     "Shared.status": "versioned, checked_out, exclusive, version, latest_version, unsaved, can_add / can_checkout / can_checkin / can_update",
-    "Shared.add": "shares a private file as version 1; it is not checked out afterwards",
+    "Shared.add": "shares a private file as version 1. Check checked_out afterwards",
     "Shared.checkout": "needed before edits can be saved; exclusive=True avoids merges, which headless Ghidra cannot do",
-    "Shared.checkin": "commits the saved program (db.save() first) as a new version",
+    "Shared.checkin": "commits a saved version. Check checked_out after requesting release",
     "Shared.update": "follows the latest version on the server",
     "Shared.undo_checkout": "discards the changes since the checkout; keep=True leaves them as '<name>.keep'",
     "Bsim.url": "without the password",
@@ -55,8 +56,10 @@ _HEADER = """\
 #   monitor (this call's TaskMonitor), programs (db of other open programs, by name), search(query), _ (previous result).
 #   Variables, imports and functions you define persist between calls. `from ghidra... import ...` works.
 # Result: the value of the last expression (or of a variable named `result`); print() output is returned too.
-# Ref = function or symbol name | int | "0x401000" | Address | any model below. Refs = one Ref or a list of them.
-# Models serialize themselves (addresses are ints in Python, hex in results); model.raw is the Ghidra object.
+# Ref = function or symbol name | int | "0x401000" | Address | Function | Symbol | String | Data | Instruction | Xref.
+# An Xref uses its source address. For a Segment, pass db.segments[0].start. Refs = one Ref or a list of them.
+# Model addresses are ints (hex in results) or qualified strings like EXTMEM:0020. model.raw is the Ghidra object.
+# Use functions and symbols with their own program's db. Pass a Symbol to rename that exact label.
 # Writes: each db write method is one undoable step ("Mecha: ..."). Raw Ghidra API writes must run inside
 #   db.write("description", fn). Group many edits in one db.write (undo history holds 50 steps).{write_note}
 # Large results are cut to fit; the full value stays in `_` for the next call (e.g. `_[100:200]`).
@@ -131,7 +134,7 @@ def _model_lines() -> list[str]:
     lines = []
     for name in _MODEL_ORDER:
         model = getattr(models, name)
-        names = [field.name for field in dataclasses.fields(model) if field.name != "raw"]
+        names = [f.name for f in dataclasses.fields(model) if f.name != "raw" and not f.name.startswith("_")]
         lines.append(f"# {name}: {', '.join(names)}")
     return lines
 

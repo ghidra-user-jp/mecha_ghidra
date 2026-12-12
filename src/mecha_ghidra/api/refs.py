@@ -7,8 +7,10 @@ class of retries.  Failures say what was looked for and offer near matches.
 from __future__ import annotations
 
 import re
+from itertools import chain
 from typing import Any
 
+from mecha_ghidra.api.models import String, Symbol, Xref
 from mecha_ghidra.errors import MechaError
 
 # Aliases used only in annotations, so the API digest can print them by name.
@@ -28,11 +30,90 @@ def is_java(value: Any, class_path: str) -> bool:
 
 
 def address_to_int(address: Any) -> int | str:
-    """Offset of a memory address; Ghidra's text for stack, external and other special spaces."""
+    """Use offsets only where Ghidra can display the address without a space name."""
     space = address.getAddressSpace()
-    if address.isMemoryAddress() and not space.isOverlaySpace():
-        return int(address.getOffset()) & ((1 << int(space.getSize())) - 1)
-    return str(address)
+    # DefaultAddressFactory turns on showSpaceName for *all* physical spaces
+    # of a multi-space language. CODE:0020 and EXTMEM:0020 must stay distinct.
+    # PyGhidra exposes showSpaceName as a write-only property. The address
+    # text itself carries the qualifier whenever this flag is set.
+    text = str(address)
+    if not address.isMemoryAddress() or space.isOverlaySpace() or ":" in text:
+        return text
+    # getOffset() counts bytes, while getSize() counts bits in the word
+    # address. Only undo Java's signed long representation.
+    return int(address.getOffset()) & ((1 << 64) - 1)
+
+
+def _stale() -> MechaError:
+    return MechaError(
+        "STALE_REFERENCE",
+        "the referenced object was deleted, moved or replaced",
+        hint="Fetch a fresh model from the current program and check its address before editing.",
+    )
+
+
+def string_component(data: Any) -> tuple[str, int] | None:
+    """The member's path and byte offset relative to its enclosing data item."""
+    # Ordinary top-level strings have no component path. Avoid crossing the
+    # Java boundary for each of them during a scan.
+    if type(data).__name__ == "ghidra.program.database.code.DataDB":
+        return None
+    path = data.getComponentPathName()
+    return None if path is None else (str(path), int(data.getRootOffset()))
+
+
+def checked_raw(program: Any, ref: Any) -> Any:
+    """Reject objects owned by another program or invalidated by an edit or Undo."""
+    raw = getattr(ref, "raw", ref)
+    owner = ref._program if isinstance(ref, Xref) else None
+    get_program = getattr(raw, "getProgram", None)
+    if owner is None and not callable(get_program) and callable(getattr(raw, "getFromAddress", None)):
+        raise MechaError(
+            "BAD_REFERENCE",
+            "cannot verify which program owns this reference",
+            hint="Pass the Xref model, or explicitly select getFromAddress() or getToAddress().",
+        )
+    if (owner is not None and owner != program) or (callable(get_program) and get_program() != program):
+        raise MechaError(
+            "PROGRAM_MISMATCH",
+            "the reference belongs to a different program",
+            hint="Use its own db, or look up the intended address or name in the target program.",
+        )
+    if isinstance(ref, String) and raw is not None:
+        # A component can still report its old address and length after the
+        # enclosing data was removed. Reading the root address first refreshes
+        # its state after a rebase, then the component path refreshes each level.
+        root = raw if ref._component is None else raw.getRoot()
+        root.getAddress()
+        if not root.isValid():
+            raise _stale()
+        if ref._component is not None:
+            raw = root.getComponent(raw.getComponentPath())
+            if raw is None or string_component(raw) != ref._component:
+                raise _stale()
+        if raw.getLength() != ref.length or str(raw.getDataType().getName()) != ref.type:
+            raise _stale()
+        return raw
+    if isinstance(ref, Xref) and owner is not None:
+        # A ReferenceDB keeps its original addresses even after relocation
+        # or deletion. Resolve its exact operand again, including at write time.
+        if ref._image_base != program.getImageBase():
+            raise _stale()
+        current = program.getReferenceManager().getReference(
+            raw.getFromAddress(), raw.getToAddress(), raw.getOperandIndex()
+        )
+        if current is None or current.getReferenceType() != raw.getReferenceType():
+            raise _stale()
+    # Undo can reuse an ID. A deleted Java proxy may then return the name or
+    # address of a different object even though getProgram() still matches.
+    if callable(get_program):
+        if is_java(raw, "ghidra.program.model.listing.Function"):
+            if raw.isDeleted() or program.getFunctionManager().getFunctionAt(raw.getEntryPoint()) != raw:
+                raise _stale()
+        elif is_java(raw, "ghidra.program.model.symbol.Symbol"):
+            if raw.isDeleted() or (isinstance(ref, Symbol) and address_to_int(raw.getAddress()) != ref.address):
+                raise _stale()
+    return raw
 
 
 def as_list(refs: Any) -> tuple[list[Any], bool]:
@@ -58,18 +139,34 @@ def _default_space_address(program: Any, offset: int) -> Any:
         ) from exc
 
 
-def _symbols_named(program: Any, name: str) -> list[Any]:
-    table = program.getSymbolTable()
-    found = list(table.getGlobalSymbols(name))
-    if not found:
-        iterator = table.getSymbols(name)
-        while iterator.hasNext() and len(found) < 32:
-            found.append(iterator.next())
-    if not found and "::" in name:
+def named_symbol(program: Any, name: str) -> Any | None:
+    """Resolve one addressable symbol, considering all scopes for an unqualified name."""
+    from ghidra.program.model.symbol import SymbolType
+
+    if "::" in name:
         from ghidra.app.util import NamespaceUtils
 
-        found = list(NamespaceUtils.getSymbols(name, program))
-    return found
+        symbols = NamespaceUtils.getSymbols(name, program)
+    else:
+        # getSymbols(name) omits a generated name (e.g. FUN_00000000)
+        # when a stored name matches. The global lookup still includes it.
+        table = program.getSymbolTable()
+        symbols = chain(table.getSymbols(name), table.getGlobalSymbols(name))
+    found = {}
+    for symbol in symbols:
+        if symbol.getSymbolType() in (SymbolType.LABEL, SymbolType.FUNCTION):
+            found[int(symbol.getID())] = symbol
+            if len(found) >= MAX_SUGGESTIONS:
+                break
+    if len(found) > 1:
+        choices = [{"name": str(s.getName(True)), "address": str(s.getAddress())} for s in found.values()]
+        raise MechaError(
+            "AMBIGUOUS_SYMBOL",
+            f"more than one symbol is named {name!r}",
+            hint="Use a fully qualified name or pass the intended Symbol from db.symbols().",
+            details={"candidates": choices},
+        )
+    return next(iter(found.values()), None)
 
 
 def suggest_symbols(program: Any, name: str) -> list[str]:
@@ -96,6 +193,18 @@ def _not_found(program: Any, what: str, name: str) -> MechaError:
     return MechaError(f"{what}_NOT_FOUND", f"no {what.lower().replace('_', ' ')} named {name!r}", hint=hint)
 
 
+def explicit_address(program: Any, text: str) -> Any:
+    """Qualified addresses and valid 0x-prefixed offsets take precedence over symbol names."""
+    if ":" in text and "::" not in text:
+        return program.getAddressFactory().getAddress(text)
+    if text[:2].lower() == "0x":
+        try:
+            return _default_space_address(program, int(text, 16))
+        except ValueError:
+            pass
+    return None
+
+
 def to_address(program: Any, ref: Any) -> Any:
     """A Ghidra ``Address`` for ``ref``."""
     if ref is None:
@@ -106,33 +215,28 @@ def to_address(program: Any, ref: Any) -> Any:
         return _default_space_address(program, int(ref))
     if isinstance(ref, str):
         text = ref.strip()
-        if text[:2].lower() == "0x":
-            try:
-                return _default_space_address(program, int(text, 16))
-            except ValueError:
-                pass
-        symbols = _symbols_named(program, text)
-        if symbols:
-            primary = [symbol for symbol in symbols if not symbol.isExternal()] or symbols
-            return primary[0].getAddress()
+        parsed = explicit_address(program, text)
+        if parsed is not None:
+            return parsed
+        symbol = named_symbol(program, text)
+        if symbol is not None:
+            return symbol.getAddress()
         if _HEX.match(text):
             return _default_space_address(program, int(text.rstrip("hH"), 16))
         parsed = program.getAddressFactory().getAddress(text)
         if parsed is not None:
             return parsed
         raise _not_found(program, "SYMBOL", text)
-    address = getattr(ref, "address", None)
-    if address is not None and not callable(address):
-        raw = getattr(ref, "raw", None)
-        if isinstance(address, str) and raw is not None:
-            return to_address(program, raw)
-        return to_address(program, address)
-    if is_java(ref, "ghidra.program.model.address.Address"):
-        return ref
+    raw = checked_raw(program, ref)
+    if is_java(raw, "ghidra.program.model.address.Address"):
+        return raw
     for getter in ("getEntryPoint", "getAddress", "getMinAddress", "getFromAddress"):
-        method = getattr(ref, getter, None)
+        method = getattr(raw, getter, None)
         if callable(method):
             return method()
+    address = getattr(ref, "address", None)
+    if address is not None and not callable(address):
+        return to_address(program, address)
     raise MechaError(
         "BAD_REFERENCE",
         f"cannot turn {type(ref).__name__} into an address",
@@ -140,36 +244,24 @@ def to_address(program: Any, ref: Any) -> Any:
     )
 
 
-def _pick_function(candidates: list[Any]) -> Any:
-    """Prefer a real body over a thunk over an external entry when a name is shared."""
-    return sorted(candidates, key=lambda function: (function.isExternal(), function.isThunk()))[0]
+def check_write_address(program: Any, ref: Any, address: Any) -> None:
+    """Revalidate after waiting for the transaction (possibly on Swing's thread)."""
+    if to_address(program, ref) != address:
+        raise _stale()
 
 
 def to_function(program: Any, ref: Any, *, containing: bool = True) -> Any:
     """The Ghidra ``Function`` named by, at, or (with ``containing``) around ``ref``."""
-    raw = getattr(ref, "raw", None)
-    if raw is not None and is_java(raw, "ghidra.program.model.listing.Function"):
+    raw = checked_raw(program, ref)
+    if is_java(raw, "ghidra.program.model.listing.Function"):
         return raw
-    if is_java(ref, "ghidra.program.model.listing.Function"):
-        return ref
+    try:
+        address = to_address(program, ref)
+    except MechaError as exc:
+        if exc.code == "SYMBOL_NOT_FOUND" and isinstance(ref, str):
+            raise _not_found(program, "FUNCTION", ref.strip()) from exc
+        raise
     manager = program.getFunctionManager()
-    if isinstance(ref, str) and ref.strip()[:2].lower() != "0x":
-        name = ref.strip()
-        listing = program.getListing()
-        candidates = list(listing.getGlobalFunctions(name))
-        if not candidates:
-            for symbol in _symbols_named(program, name):
-                function = manager.getFunctionAt(symbol.getAddress())
-                if function is None and symbol.isExternal():
-                    obj = symbol.getObject()
-                    function = obj if is_java(obj, "ghidra.program.model.listing.Function") else None
-                if function is not None and function not in candidates:
-                    candidates.append(function)
-        if candidates:
-            return _pick_function(candidates)
-        if not _HEX.match(name):
-            raise _not_found(program, "FUNCTION", name)
-    address = to_address(program, ref)
     function = manager.getFunctionAt(address)
     if function is None and containing:
         function = manager.getFunctionContaining(address)
@@ -188,7 +280,12 @@ __all__ = [
     "Refs",
     "address_to_int",
     "as_list",
+    "check_write_address",
+    "checked_raw",
+    "explicit_address",
     "is_java",
+    "named_symbol",
+    "string_component",
     "suggest_symbols",
     "to_address",
     "to_function",

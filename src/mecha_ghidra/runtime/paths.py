@@ -8,20 +8,25 @@ process or container.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 from mecha_ghidra.errors import PATH_NOT_ALLOWED, PROGRAM_NOT_FOUND, MechaError
 
-_HASH_CACHE: dict[tuple[str, int, int], str] = {}
 
-
-def project_files_in(folder: Any) -> Iterator[Any]:
+def project_files_in(folder: Any, *, check_cancelled: Callable[[], None] | None = None) -> Iterator[Any]:
     """Walk project files lazily so only presentation needs a size limit."""
-    yield from folder.getFiles()
+    if check_cancelled:
+        check_cancelled()
+    for item in folder.getFiles():
+        if check_cancelled:
+            check_cancelled()
+        yield item
+    if check_cancelled:
+        check_cancelled()
     for child in folder.getFolders():
-        yield from project_files_in(child)
+        yield from project_files_in(child, check_cancelled=check_cancelled)
 
 
 def resolve_import_path(path: str, roots: tuple[Path, ...]) -> Path:
@@ -49,18 +54,18 @@ def resolve_import_path(path: str, roots: tuple[Path, ...]) -> Path:
     return resolved
 
 
-def file_sha256(path: Path) -> str:
-    """SHA-256 of a file, cached by path, size and modification time."""
-    stat = path.stat()
-    key = (str(path), stat.st_size, stat.st_mtime_ns)
-    cached = _HASH_CACHE.get(key)
-    if cached is None:
-        digest = hashlib.sha256()
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1 << 20), b""):
-                digest.update(chunk)
-        cached = _HASH_CACHE[key] = digest.hexdigest()
-    return cached
+def file_sha256(path: Path, *, check_cancelled: Callable[[], None] | None = None) -> str:
+    """Hash the current bytes once per lookup. A replacement may preserve all timestamps."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            if check_cancelled:
+                check_cancelled()
+            chunk = handle.read(1 << 20)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 __all__ = ["file_sha256", "resolve_import_path"]

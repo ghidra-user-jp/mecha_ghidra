@@ -9,10 +9,9 @@ Ownership is the difference from the headless backend:
   the user would (never hidden: an invisible program with unsaved changes is
   a trap).  Ghidra's own prompts — analyse?, check out?, upgrade? — are left
   to the user;
-* each bound program gets a consumer of its own, so a running call keeps the
-  program alive when the user closes its tab.  The consumer is released as
-  soon as the tab is gone and the call has ended, so the program then really
-  closes instead of lingering with the user's discarded changes;
+* each binding owns a consumer only while the program has a tab. The last
+  tab's close event releases it synchronously, so reopening a discarded file
+  cannot recover the old in-memory edits, even within the same Swing event;
 * closing a program here only unbinds it: nothing is saved, the tab stays;
 * importing, analysing and version control are the user's, in Ghidra.
 
@@ -42,12 +41,32 @@ from mecha_ghidra.errors import (
     MechaError,
 )
 from mecha_ghidra.gui import readiness
-from mecha_ghidra.gui.edt import modal_dialog_titles, post_to_edt
+from mecha_ghidra.gui.edt import is_edt_busy, modal_dialog_titles, post_to_edt, run_on_edt
 from mecha_ghidra.gui.launch import GuiLaunch
-from mecha_ghidra.gui.write import WriteBoundary, blocked_by, busy_error, refuse_in_section, unsupported
+from mecha_ghidra.gui.write import (
+    WriteBoundary,
+    busy_error,
+    check_cancelled,
+    refuse_in_section,
+    unsupported,
+)
 from mecha_ghidra.runtime import jvm
-from mecha_ghidra.runtime.backend import Capabilities, OpenSpec, ProgramHandle, TransactionOutcome
+from mecha_ghidra.runtime.backend import (
+    CancelProbe,
+    Capabilities,
+    LocatedProgram,
+    OpenSpec,
+    OpenTarget,
+    ProgramHandle,
+    TransactionOutcome,
+    cancel_probe,
+    monitor_check,
+)
+from mecha_ghidra.runtime.backend import (
+    file_id as _file_id,
+)
 from mecha_ghidra.runtime.headless import (
+    MAX_IMPORT_MATCHES,
     MAX_PROJECT_FILES,
     PROGRAM_CONTENT_TYPE,
     describe_program,
@@ -67,7 +86,7 @@ PROJECT_CLOSED = "PROJECT_CLOSED"
 OPEN_REGISTRATION_TIMEOUT_SECONDS = 30.0
 # How long an open that registered its program waits for the open to end or for its prompt.
 PROMPT_SETTLE_SECONDS = 2.0
-# How long a save waits for the program to show no unsaved changes.
+# How long a save can wait to start on Swing.
 SAVE_TIMEOUT_SECONDS = 120.0
 # How often bound programs are checked for a tab the user closed.
 TAB_WATCH_SECONDS = 1.0
@@ -91,13 +110,17 @@ def open_programs(tool: Any) -> list[Any]:
     return [] if manager is None else list(manager.getAllOpenPrograms())
 
 
-def _same_file(program: Any, domain_file: Any) -> bool:
-    """The project's own file, not a past version (a proxy) or another project's file at the same path."""
+def _same_file(program: Any, domain_file: Any, file_id: str | None = None) -> bool:
+    """GhidraFile.equals checks only the project and path. Check a captured file ID too."""
     try:
         program_file = program.getDomainFile()
+        return (
+            program_file is not None
+            and bool(program_file.equals(domain_file))
+            and (file_id is None or _file_id(program_file) == file_id)
+        )
     except Exception:
         return False
-    return program_file is not None and bool(program_file.equals(domain_file))
 
 
 def find_open_program(project: Any, domain_file: Any) -> tuple[Any, Any]:
@@ -128,8 +151,34 @@ def _open_failure(path: str, why: str) -> MechaError:
     )
 
 
+def _open_file_tab(manager: Any, domain_file: Any, version: int, state: int, monitor: Any, file_id: str | None) -> None:
+    """Open by project path on Swing, allowing a pending Save As notification to settle."""
+
+    def still_requested() -> bool:
+        return (file_id is None or _file_id(domain_file) == file_id) and (monitor is None or not monitor.isCancelled())
+
+    existing = list(manager.getAllOpenPrograms())
+    if not still_requested():
+        return
+    opened = manager.openProgram(domain_file, version, state)
+    if opened is None or _same_file(opened, domain_file, file_id) or opened not in existing:
+        return
+    # MultiProgramManager updates its locator on FILE_CHANGED, after the Program
+    # itself has switched files. Only retry a stale lookup of an existing tab.
+    # A dismissed open dialog returns None and must never be presented again.
+    if still_requested():
+        opened.flushEvents()
+        if still_requested():
+            manager.openProgram(domain_file, version, state)
+
+
 def open_in_gui(
-    project: Any, domain_file: Any, monitor: Any = None, *, timeout: float = OPEN_REGISTRATION_TIMEOUT_SECONDS
+    project: Any,
+    domain_file: Any,
+    monitor: Any = None,
+    *,
+    file_id: str | None = None,
+    timeout: float = OPEN_REGISTRATION_TIMEOUT_SECONDS,
 ) -> Any:
     """The GUI's Program for ``domain_file``, opening it as a CodeBrowser tab if no tool has it.
 
@@ -143,41 +192,50 @@ def open_in_gui(
     from ghidra.app.services import ProgramManager
     from ghidra.framework.model import DomainFile
 
+    check = monitor_check(monitor)
     path = str(domain_file.getPathname())
+    if file_id is None:
+        file_id = _file_id(domain_file)
     program, tool = find_open_program(project, domain_file)
-    work = readiness.PostedWork()
-    if program is not None:
-        manager = _manager(tool)
-        if bool(manager.isVisible(program)):
-            return program
-        present = program  # open but hidden (kept by another plugin): give it a tab
-
-        def open_tab() -> None:
-            if work.begin():
-                try:
-                    manager.openProgram(present, ProgramManager.OPEN_VISIBLE)
-                finally:
-                    work.end()
-    else:
+    check()
+    if program is None:
         tool = readiness.ensure_code_browser(project)
-        manager = _manager(tool)
+    manager = _manager(tool)
+    if program is not None and bool(manager.isVisible(program)):
+        return program
+    work = readiness.PostedWork()
 
-        def open_tab() -> None:
-            if work.begin():
-                try:
-                    manager.openProgram(domain_file, DomainFile.DEFAULT_VERSION, ProgramManager.OPEN_VISIBLE)
-                finally:
-                    work.end()
+    def open_tab() -> None:
+        if not work.begin():
+            return
+        try:
+            if program is None:
+                _open_file_tab(
+                    manager, domain_file, DomainFile.DEFAULT_VERSION, ProgramManager.OPEN_VISIBLE, monitor, file_id
+                )
+            elif (
+                not program.isClosed()
+                and _same_file(program, domain_file, file_id)
+                and (monitor is None or not monitor.isCancelled())
+            ):
+                # Another plugin can keep a hidden Program alive across Save As.
+                # Revalidate it on Swing before giving it a visible tab.
+                manager.openProgram(program, ProgramManager.OPEN_VISIBLE)
+        finally:
+            work.end()
 
+    check()
     post_to_edt(open_tab, label=f"opening {path} in the Ghidra GUI")
     deadline = readiness.DialogAwareDeadline(timeout, work=work)
     while not deadline.expired():
-        if monitor is not None and monitor.isCancelled():
+        try:
+            check()
+        except ExecutionInterrupted:
             work.abandon()
-            raise ExecutionInterrupted("cancelled")
+            raise
         done = work.done  # read before looking, so a registration just before it is not missed
         for candidate in open_programs(tool):
-            if _same_file(candidate, domain_file) and bool(manager.isVisible(candidate)):
+            if _same_file(candidate, domain_file, file_id) and bool(manager.isVisible(candidate)):
                 if not done:
                     _await_prompt_or_end(work)
                 return candidate
@@ -201,8 +259,24 @@ def _await_prompt_or_end(work: readiness.PostedWork, seconds: float = PROMPT_SET
         time.sleep(readiness.POLL_SECONDS)
 
 
+def _require_savable(program: Any) -> None:
+    domain_file = program.getDomainFile()
+    if not bool(program.canSave()) or domain_file is None or bool(domain_file.isReadOnly()):
+        raise MechaError(
+            "SAVE_REFUSED",
+            f"{program.getName()} cannot be saved in place (read-only, or a versioned file that is not checked out)",
+            hint="The user saves it under another name, or checks it out, in Ghidra.",
+        )
+
+
 def save_in_gui(
-    project: Any, program: Any, boundary: WriteBoundary, cancel: Any = None, *, timeout: float = SAVE_TIMEOUT_SECONDS
+    project: Any,
+    program: Any,
+    boundary: WriteBoundary,
+    cancel: CancelProbe | None = None,
+    *,
+    timeout: float = SAVE_TIMEOUT_SECONDS,
+    require_tool: Callable[[], Any] | None = None,
 ) -> None:
     """Save ``program`` the way File > Save does, and confirm it has no unsaved changes left.
 
@@ -214,17 +288,10 @@ def save_in_gui(
     behind the prompt.  A program that cannot be saved in place would make
     Ghidra ask for Save As; that is an error here instead of a dialog.
     """
+    _require_savable(program)
     domain_file = program.getDomainFile()
-    if not bool(program.canSave()) or domain_file is None or bool(domain_file.isReadOnly()):
-        raise MechaError(
-            "SAVE_REFUSED",
-            f"{program.getName()} cannot be saved in place (read-only, or a versioned file that is not checked out)",
-            hint="The user saves it under another name, or checks it out, in Ghidra.",
-        )
-    tool = tool_showing(project, program)
-    if tool is None:
-        raise MechaError(PROGRAM_NOT_OPEN, f"{program.getName()} is no longer open in Ghidra")
-    manager = _manager(tool)
+    file_id = _file_id(domain_file)
+    path = domain_file.getPathname()
     deadline = time.monotonic() + timeout
     seen: list[str] = []
     while True:
@@ -235,32 +302,59 @@ def save_in_gui(
         def save(outcome: dict[str, Any] = outcome, work: readiness.PostedWork = work) -> None:
             if not work.begin():
                 return  # the caller gave up waiting: saving now would contradict its error
-            blocker = blocked_by(program)
-            if blocker is not None:
-                outcome["busy"] = blocker
-                return
             try:
-                manager.saveProgram(program)  # on the Swing thread this saves before it returns
+                # A consumer keeps even a discarded Program alive. Only a tool still showing
+                # the original file may save it after the user has answered a close prompt.
+                if require_tool is not None:
+                    require_tool()
+                check_cancelled(cancel)
+                if time.monotonic() >= deadline:
+                    return
+                with boundary.save_lock(program) as blocker:
+                    if blocker is not None:
+                        outcome["busy"] = blocker
+                        return
+                    tool = require_tool() if require_tool is not None else tool_showing(project, program)
+                    if tool is None or not _same_file(program, domain_file, file_id):
+                        raise MechaError(PROGRAM_NOT_OPEN, f"{path} is no longer open in Ghidra")
+                    manager = _manager(tool)
+                    _require_savable(program)
+                    check_cancelled(cancel)
+                    if time.monotonic() >= deadline:
+                        return
+                    manager.saveProgram(program)  # on Swing this saves before it returns
+                    # Confirm before the next edit can dirty the file again.
+                    outcome["saved"] = not program.isChanged()
+            except BaseException as exc:
+                outcome["error"] = exc
             finally:
-                outcome["done"] = True
+                work.end()
 
-        post_to_edt(save, label=f"saving {domain_file.getPathname()}")
-        while not outcome and time.monotonic() < deadline:
+        post_to_edt(save, label=f"saving {path}")
+        while not work.done:
+            reason = cancel() if cancel is not None else None
+            if reason is not None and work.abandon():
+                raise ExecutionInterrupted(reason)
+            # The deadline bounds admission. Once Swing is saving, keep the session
+            # reserved until the outcome is known, even if the client stopped waiting.
+            if time.monotonic() >= deadline and work.abandon():
+                break
             seen.extend(title for title in modal_dialog_titles() if title not in seen)
             time.sleep(readiness.POLL_SECONDS)
+        if "error" in outcome:
+            raise outcome["error"]
         if "busy" not in outcome or time.monotonic() >= deadline:
-            work.abandon()
             break
     dialogs = f" (dialogs seen: {', '.join(seen)})" if seen else ""
     if "busy" in outcome:
         raise busy_error(program, outcome["busy"], nothing="saved")
-    if "done" not in outcome:
+    if "saved" not in outcome:
         raise MechaError(
             "SAVE_FAILED",
-            f"the Ghidra GUI did not finish saving within {timeout:g} s{dialogs}",
+            f"the Ghidra GUI did not start saving within {timeout:g} s{dialogs}",
             details={"modal_dialogs": modal_dialog_titles()},
         )
-    if bool(program.isChanged()):
+    if not outcome["saved"]:
         raise MechaError(
             "SAVE_FAILED",
             f"Ghidra's save ended with {program.getName()} still changed (cancelled or failed){dialogs}",
@@ -274,9 +368,87 @@ class _Binding:
     """One bound program: the handle, who uses it, and whether its tab is gone."""
 
     handle: ProgramHandle
+    file_id: str | None
+    file_listener: Any = None
     session: Any = None
     expired: bool = False  # the tab was seen closed: the binding never comes back
     released: bool = False
+
+
+def _stale_target(handle: ProgramHandle) -> MechaError:
+    return MechaError(
+        PROGRAM_NOT_OPEN,
+        f"{handle.key} is no longer open in Ghidra (the tab was closed or saved as another file)",
+        hint="Call open_program with the path of the file you want.",
+    )
+
+
+def _file_listener(changed: Callable[[Any], None]) -> Any:
+    import jpype
+    from ghidra.framework.data import DomainObjectFileListener
+
+    return jpype.JProxy(DomainObjectFileListener, dict={"domainFileChanged": changed})
+
+
+class _TabEvents:
+    """Observe tab removal on Swing, including in tools launched after startup."""
+
+    def __init__(self, project: Any, closed: Callable[[Any, Any], None]):
+        import jpype
+        from ghidra.app.events import ProgramClosedPluginEvent, ProgramVisibilityChangePluginEvent
+        from ghidra.framework.model import WorkspaceChangeListener
+        from ghidra.framework.plugintool.util import PluginEventListener
+
+        self.manager = project.getToolManager()
+        self.listeners: dict[Any, Any] = {}
+        self.events = (ProgramClosedPluginEvent, ProgramVisibilityChangePluginEvent)
+
+        def add(_workspace: Any, tool: Any) -> None:
+            if tool in self.listeners:
+                return
+
+            def event_sent(event: Any) -> None:
+                try:
+                    if isinstance(event, ProgramVisibilityChangePluginEvent) and event.isProgramVisible():
+                        return
+                    program = event.getProgram()
+                    if program is not None:
+                        closed(tool, program)
+                except BaseException:
+                    logger.exception("could not process a tab closing in Ghidra")
+
+            listener = jpype.JProxy(PluginEventListener, dict={"eventSent": event_sent})
+            for event in self.events:
+                tool.addEventListener(event, listener)
+            self.listeners[tool] = listener
+
+        def removed(_workspace: Any, tool: Any) -> None:
+            self.listeners.pop(tool, None)  # disposal clears the tool's event manager
+
+        def ignore(_event: Any) -> None:
+            pass
+
+        self.workspace_listener = jpype.JProxy(
+            WorkspaceChangeListener,
+            dict={
+                "toolAdded": add,
+                "toolRemoved": removed,
+                "workspaceAdded": ignore,
+                "workspaceRemoved": ignore,
+                "workspaceSetActive": ignore,
+                "propertyChange": ignore,
+            },
+        )
+        self.manager.addWorkspaceChangeListener(self.workspace_listener)
+        for tool in self.manager.getRunningTools():
+            add(None, tool)
+
+    def dispose(self) -> None:
+        self.manager.removeWorkspaceChangeListener(self.workspace_listener)
+        for tool, listener in self.listeners.items():
+            for event in self.events:
+                tool.removeEventListener(event, listener)
+        self.listeners.clear()
 
 
 class GuiBackend:
@@ -296,6 +468,8 @@ class GuiBackend:
         self._local = threading.local()
         self._bindings: dict[int, _Binding] = {}
         self._bindings_lock = threading.Lock()
+        self._tab_events: _TabEvents | None = None
+        self._tabs_changed = threading.Event()
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -305,6 +479,7 @@ class GuiBackend:
             self.project = readiness.await_gui(
                 self.launch, self.stop, report or (lambda stage: logger.info("start-up: %s", stage))
             )
+            self._tab_events = run_on_edt(lambda: _TabEvents(self.project, self._tab_closed))
             threading.Thread(target=self._watch_tabs, name="mecha-gui-tabs", daemon=True).start()
         finally:
             if not self.launch.exiting.is_set():
@@ -313,6 +488,10 @@ class GuiBackend:
     def shutdown(self) -> None:
         """Stop this backend's own threads.  The project and the programs stay with Ghidra."""
         self.stop.set()
+        self._tabs_changed.set()
+        if self._tab_events is not None and not self.launch.exiting.is_set():
+            run_on_edt(self._tab_events.dispose)
+            self._tab_events = None
 
     @property
     def gone(self) -> bool:
@@ -370,19 +549,12 @@ class GuiBackend:
 
         return FlatProgramAPI(handle.program, monitor)
 
-    def _cancel_probe(self) -> Callable[[], str | None] | None:
+    def _cancel_probe(self, handle: ProgramHandle | None = None, monitor: Any = None) -> CancelProbe | None:
         """Why the calling thread's current call was stopped, asked while it waits or runs a section."""
-        monitor = getattr(self._local, "monitor", None)
         if monitor is None:
-            return None
-
-        def probe() -> str | None:
-            if not monitor.isCancelled():
-                return None
-            timed_out = getattr(monitor, "didTimeout", None)
-            return "timeout" if timed_out is not None and timed_out() else "cancelled"
-
-        return probe
+            monitor = getattr(self._local, "monitor", None)
+        binding = self._binding(handle) if handle is not None else None
+        return cancel_probe(binding.session if binding is not None else None, monitor)
 
     # ------------------------------------------------------------------ project
 
@@ -409,9 +581,8 @@ class GuiBackend:
             files.append(entry)
         return files
 
-    def locate(self, spec: OpenSpec) -> str:
-        """The project path ``spec`` names.  Unlike the headless backend this never returns None: a
-        file that is not in the project is refused, because the GUI backend does not import."""
+    def locate(self, spec: OpenSpec, *, check_cancelled: Callable[[], None] | None = None) -> LocatedProgram:
+        """Identify an existing project file. The GUI backend cannot import files."""
         path = spec.path.strip()
         data = self._active().getProjectData()
         local = Path(path).expanduser()
@@ -419,26 +590,41 @@ class GuiBackend:
         if path.startswith("/") or ("/" in project_name and not local.exists()):
             existing = data.getFile("/" + project_name.lstrip("/"))
             if existing is not None:
-                return str(existing.getPathname())
-        candidates = project_files_in(data.getRootFolder())
+                return LocatedProgram.capture(existing)
+        candidates = project_files_in(data.getRootFolder(), check_cancelled=check_cancelled)
         name = path.replace("\\", "/").rsplit("/", 1)[-1]
         if local.is_file():
             # A file on disk: the project may hold it already (the same bytes), under any name.
             try:
-                digest = file_sha256(resolve_import_path(path, self.settings.import_roots))
-            except MechaError:
-                digest = None
-            programs = [item for item in candidates if str(item.getContentType()) == PROGRAM_CONTENT_TYPE]
-            same = [item for item in programs if str(item.getMetadata().get("Executable SHA256")) == digest]
-            if same:
-                return str(next((item for item in same if str(item.getName()) == name), same[0]).getPathname())
+                local = resolve_import_path(path, self.settings.import_roots)
+            except MechaError as exc:
+                raise unsupported(f"{path} cannot be looked up as a local file", _IMPORT_HINT) from exc
+            digest = file_sha256(local, check_cancelled=check_cancelled)
+            matches = []
+            for item in candidates:
+                if str(item.getContentType()) != PROGRAM_CONTENT_TYPE:
+                    continue
+                target = LocatedProgram.capture(item).match_source(item.getMetadata(), digest)
+                if target is not None:
+                    matches.append(target)
+                    if len(matches) == MAX_IMPORT_MATCHES:
+                        break
+            if len(matches) > 1:
+                raise MechaError(
+                    "AMBIGUOUS_IMPORT",
+                    "Multiple project programs match the file.",
+                    hint="Use open_program with the exact project path of the copy you want.",
+                    details={"candidates": sorted(match.key for match in matches)},
+                )
+            if matches:
+                return matches[0]
             raise unsupported(
                 f"{path} is a file on disk that is not in the Ghidra project; the GUI backend does not import files",
                 _IMPORT_HINT,
             )
         named = [item for item in candidates if str(item.getName()) == path] if path == name else []
         if len(named) == 1:
-            return str(named[0].getPathname())
+            return LocatedProgram.capture(named[0])
         if named:
             raise MechaError(
                 PROGRAM_NOT_FOUND,
@@ -453,26 +639,29 @@ class GuiBackend:
         )
 
     def open_program(self, spec: OpenSpec, monitor: Any, phase: Callable[[str], None]) -> ProgramHandle:
+        target = self.locate(spec, check_cancelled=monitor_check(monitor))
+        return self.open_located(spec, target, monitor, phase)
+
+    def open_located(
+        self, spec: OpenSpec, target: OpenTarget, monitor: Any, phase: Callable[[str], None]
+    ) -> ProgramHandle:
         from java.lang import Object
 
         project = self._active()
-        key = self.locate(spec)
+        if not isinstance(target, LocatedProgram):
+            raise MechaError(PROGRAM_NOT_FOUND, f"{spec.path} is not in the project")
+        key = target.key
         domain_file = project.getProjectData().getFile(key)
         if domain_file is None:
             raise MechaError(PROGRAM_NOT_FOUND, f"{key} is no longer in the project")
         if str(domain_file.getContentType()) != PROGRAM_CONTENT_TYPE:
             raise MechaError(PROGRAM_NOT_FOUND, f"{key} is a {domain_file.getContentType()}, not a program")
         phase("opening in Ghidra")
-        program = open_in_gui(project, domain_file, monitor)
-        # The tab first, then the consumer: checked the other way round, a tab closed in between
-        # would leave a consumer on a program nobody shows.
+        target.require_file(domain_file)
+        file_id = target.file_id
+        program = open_in_gui(project, domain_file, monitor, file_id=file_id)
+        target.require_program(program)
         consumer = Object()
-        if tool_showing(project, program) is None or not bool(program.addConsumer(consumer)):
-            raise MechaError(
-                PROGRAM_NOT_OPEN,
-                f"{key} was closed in Ghidra while it was being opened",
-                hint="Call open_program again.",
-            )
         notes: dict[str, Any] = {}
         dialogs = modal_dialog_titles()
         if dialogs:
@@ -487,67 +676,160 @@ class GuiBackend:
             imported=False,
             notes=notes,
         )
-        with self._bindings_lock:
-            self._bindings[id(handle)] = _Binding(handle)
+
+        # Register in the same Swing turn as taking the consumer. Otherwise a close
+        # event could see no binding even though we already keep the file alive.
+        def bind() -> None:
+            if (
+                not _same_file(program, domain_file, file_id)
+                or tool_showing(self._active(), program) is None
+                or not bool(program.addConsumer(consumer))
+            ):
+                raise MechaError(
+                    PROGRAM_NOT_OPEN,
+                    f"{key} was closed in Ghidra while it was being opened",
+                    hint="Call open_program again.",
+                )
+            self._register(handle, file_id)
+
+        run_on_edt(bind)
         return handle
 
     # ------------------------------------------------------------------ bound programs
+
+    def _register(self, handle: ProgramHandle, file_id: str | None) -> None:
+        binding = _Binding(handle, file_id)
+
+        def changed(_program: Any) -> None:
+            # Immediate notification from setDomainFile, possibly under Ghidra's
+            # own locks. Retire even if the program switches back before polling.
+            binding.expired = True
+            self._tabs_changed.set()
+
+        try:
+            binding.file_listener = _file_listener(changed)
+            handle.program.addDomainFileListener(binding.file_listener)
+            if binding.expired or not _same_file(handle.program, handle.domain_file, file_id):
+                raise MechaError(PROGRAM_NOT_OPEN, f"{handle.key} changed while opening in Ghidra")
+            with self._bindings_lock:
+                self._bindings[id(handle)] = binding
+        except BaseException:
+            self._release_on_edt(binding)
+            raise
 
     def _binding(self, handle: ProgramHandle) -> _Binding | None:
         with self._bindings_lock:
             return self._bindings.get(id(handle))
 
-    def is_open(self, handle: ProgramHandle) -> bool:
+    def _require_tool(self, handle: ProgramHandle) -> Any:
+        """A tab in the original project for the original file. Save As reuses the same Program."""
         binding = self._binding(handle)
-        if binding is None or binding.expired or self.gone:
-            return False
-        try:
-            shown = (
-                not handle.program.isClosed()
-                and self.project_is_open()
-                and tool_showing(self.project, handle.program) is not None
-            )
-        except Exception:
-            shown = False
-        if not shown:
+        if binding is not None and not binding.expired and not self.gone:
+            project = self._active()
+            if not handle.program.isClosed() and _same_file(handle.program, handle.domain_file, binding.file_id):
+                tool = tool_showing(project, handle.program)
+                if tool is not None and not binding.expired:
+                    return tool
             binding.expired = True
-        return shown
+        raise _stale_target(handle)
+
+    def _validate_write(self, handle: ProgramHandle) -> Callable[[], None]:
+        """Check the tab now and return a lock-safe check for a concurrent Save As."""
+        self._require_tool(handle)
+        binding = self._binding(handle)
+
+        def recheck() -> None:
+            # createFile takes the file system lock before the transaction manager.
+            # Under that manager, read only the immediate file listener's Python flag.
+            if binding is None or binding.expired or self.gone:
+                raise _stale_target(handle)
+
+        return recheck
+
+    def is_open(self, handle: ProgramHandle) -> bool:
+        try:
+            self._require_tool(handle)
+        except Exception:
+            binding = self._binding(handle)
+            if binding is not None:
+                binding.expired = True
+            return False
+        return True
+
+    def _tab_closed(self, tool: Any, program: Any) -> None:
+        """Run before the tool releases its consumer, even on an immediate reopen."""
+        if self.gone:
+            return
+        with self._bindings_lock:
+            bindings = list(self._bindings.values())
+        matching = [b for b in bindings if not b.released and b.handle.program == program]
+        if not matching:
+            return
+        # On tool disposal, its own manager still lists the tab during this event.
+        for other in readiness.running_program_tools(self.project):
+            if other != tool and _manager(other).isVisible(program):
+                return
+        for binding in matching:
+            self._release_on_edt(binding)
+        self._tabs_changed.set()
 
     def _release(self, binding: _Binding) -> None:
-        with self._bindings_lock:
-            if binding.released:
-                return
-            binding.released = binding.expired = True
-            self._bindings.pop(id(binding.handle), None)
+        """Keep the binding visible to a closing tab until Swing has released the consumer."""
+        if not binding.released and not self.gone:
+            try:
+                run_on_edt(lambda: self._release_on_edt(binding))
+            except MechaError as exc:
+                if not is_edt_busy(exc):
+                    raise
+                # An interrupted open can leave a consumer without a session.
+                # Retire it now and let the tab watcher retry on Swing.
+                binding.expired = True
+                self._tabs_changed.set()
+        if binding.released:
+            with self._bindings_lock:
+                self._bindings.pop(id(binding.handle), None)
+
+    def _release_on_edt(self, binding: _Binding) -> None:
+        if binding.released or self.gone:
+            return
+        binding.released = binding.expired = True
+        if binding.file_listener is not None:
+            try:
+                binding.handle.program.removeDomainFileListener(binding.file_listener)
+            except Exception:
+                logger.debug("removing file listener for %s failed", binding.handle.key, exc_info=True)
+            binding.file_listener = None
         try:
             binding.handle.program.release(binding.handle.consumer)
         except Exception:
             logger.debug("releasing %s failed", binding.handle.key, exc_info=True)
 
+    def _reap_tabs(self) -> None:
+        """Invalidate leases off Swing. Polling also catches Save As and project closure."""
+        with self._bindings_lock:
+            bindings = list(self._bindings.values())
+        for binding in bindings:
+            try:
+                if not binding.expired and self.is_open(binding.handle):
+                    continue
+                if binding.session is not None:
+                    binding.session.workspace._forget(binding.session)
+                self._release(binding)
+            except Exception:
+                logger.debug("tab watch failed", exc_info=True)
+
     def _watch_tabs(self) -> None:
-        """Release the consumer of a program whose tab the user closed, once no call uses it.
-
-        Held any longer, the program would stay open behind the user's back,
-        with the changes they chose not to save, and Ghidra would offer it for
-        saving again at exit.
-        """
         jvm.attach_current_thread("mecha-gui-tabs")
-        while not self.stop.wait(TAB_WATCH_SECONDS):
-            if self.launch.exiting.is_set():
-                return
-            with self._bindings_lock:
-                bindings = list(self._bindings.values())
-            for binding in bindings:
-                try:
-                    if not binding.expired:
-                        self.is_open(binding.handle)
-                    session = binding.session
-                    if binding.expired and (session is None or session.busy_with() is None):
-                        self._release(binding)
-                except Exception:  # the JVM is going down
-                    logger.debug("tab watch failed", exc_info=True)
+        try:
+            while not self.gone:
+                self._tabs_changed.wait(TAB_WATCH_SECONDS)
+                self._tabs_changed.clear()
+                if not self.gone:
+                    self._reap_tabs()
+        finally:
+            self.detach_thread()
 
-    def analyze(self, handle: ProgramHandle, monitor: Any, *, force: bool = False) -> None:
+    def analyze(self, handle: ProgramHandle, monitor: Any, *, force: bool = False) -> bool:
         raise unsupported(
             "auto-analysis is not started from the AI side in the GUI backend",
             "Ask the user to run Analysis > Auto Analyze in Ghidra; its results appear here at once.",
@@ -558,14 +840,21 @@ class GuiBackend:
 
         if edt.is_edt():
             raise refuse_in_section("db.save()")
+        self._require_tool(handle)
         if not handle.program.isChanged():
             return
-        save_in_gui(self._active(), handle.program, self.boundary, self._cancel_probe())
+        save_in_gui(
+            self.project,
+            handle.program,
+            self.boundary,
+            self._cancel_probe(handle, monitor),
+            require_tool=lambda: self._require_tool(handle),
+        )
 
     def close(self, handle: ProgramHandle, *, save: bool) -> None:
         """Unbind ``handle``.  ``save`` is ignored: the program and its changes stay with the user."""
         binding = self._binding(handle)
-        if binding is not None and not self.launch.exiting.is_set():
+        if binding is not None:
             self._release(binding)
 
     def unsaved(self, handle: ProgramHandle) -> bool:
@@ -603,8 +892,10 @@ class GuiBackend:
     def extras(self, session: Any) -> dict[str, Any]:
         from mecha_ghidra.api.gui import Gui
 
-        binding = self._binding(session.handle)
-        if binding is not None:
+        with self._bindings_lock:
+            binding = self._bindings.get(id(session.handle))
+            if binding is None or binding.expired:
+                raise MechaError(PROGRAM_NOT_OPEN, f"{session.key} was closed in Ghidra while it was being opened")
             binding.session = session
         return {"gui": Gui(session)}
 
@@ -620,12 +911,23 @@ class GuiBackend:
 
         if edt.is_edt():
             raise refuse_in_section("db.gui.show()")
-        return context.show_program(self._active(), session.program, address)
+        return context.show_program(
+            session.program,
+            address,
+            require_tool=lambda: self._require_tool(session.handle),
+            cancel=self._cancel_probe(session.handle, session.monitor),
+        )
 
     # ------------------------------------------------------------------ writes
 
     def transact(self, handle: ProgramHandle, description: str, fn: Callable[[], T]) -> tuple[T, TransactionOutcome]:
-        return self.boundary.transact(handle.program, description, fn, cancel=self._cancel_probe())
+        return self.boundary.transact(
+            handle.program,
+            description,
+            fn,
+            cancel=self._cancel_probe(handle),
+            validate=lambda: self._validate_write(handle),
+        )
 
     def open_transaction(self, handle: ProgramHandle) -> dict[str, Any] | None:
         """What is open right now.  It may be the user's or Ghidra's, not a leak of ours: the session
@@ -639,8 +941,21 @@ class GuiBackend:
             hint="End your own with program.endTransaction(id, False); otherwise wait for it to finish.",
         )
 
-    def undo(self, handle: ProgramHandle, steps: int) -> list[str]:
-        return self.boundary.undo(handle.program, steps, cancel=self._cancel_probe())
+    def undo(
+        self,
+        handle: ProgramHandle,
+        steps: int,
+        *,
+        cancel: CancelProbe | None = None,
+        completed: list[str] | None = None,
+    ) -> list[str]:
+        return self.boundary.undo(
+            handle.program,
+            steps,
+            cancel=cancel or self._cancel_probe(handle),
+            validate=lambda: self._validate_write(handle),
+            completed=completed,
+        )
 
     def undo_marker(self, handle: ProgramHandle) -> Any:
         return undo_marker(handle.program)

@@ -5,10 +5,16 @@ from __future__ import annotations
 import dataclasses
 import enum
 import json
+from types import SimpleNamespace
+
+import pytest
 
 from mecha_ghidra.api.models import Instruction, String, Symbol, Xref
-from mecha_ghidra.runtime.serialize import fit_to_budget, json_text, to_jsonable, type_label
+from mecha_ghidra.errors import ExecutionInterrupted, MechaError
+from mecha_ghidra.runtime import serialize
+from mecha_ghidra.runtime.serialize import IterationStats, fit_to_budget, json_text, to_jsonable, type_label, utf8_safe
 from mecha_ghidra.runtime.streams import BoundedText
+from mecha_ghidra.server.envelope import render_execution
 
 
 class Color(enum.Enum):
@@ -84,8 +90,209 @@ def test_cycles_and_depth_do_not_recurse_forever():
     json.dumps(to_jsonable(deep))
 
 
+def test_depth_limit_skips_container_contents_and_checks_deadline(monkeypatch):
+    visited = []
+
+    class Row:
+        def __repr__(self):
+            visited.append(self)
+            return "row"
+
+    deep = [Row()] * 100
+    for _ in range(serialize.MAX_DEPTH):
+        deep = [deep]
+    converted = to_jsonable(deep)
+    for _ in range(serialize.MAX_DEPTH):
+        converted = converted[0]
+    assert converted == "<list (max depth)>"
+    assert not visited
+
+    clock = iter([1.0, 3.0])
+    monkeypatch.setattr(serialize, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    with pytest.raises(ExecutionInterrupted, match="timeout"):
+        to_jsonable(deep, iterations=IterationStats(deadline=2.0))
+
+
+def test_nested_tuple_keys_keep_distinct_names():
+    data = {((1,),): "first", ((2,),): "second"}
+    assert to_jsonable(data) == {"[[1]]": "first", "[[2]]": "second"}
+
+
 def test_generators_are_materialized():
     assert to_jsonable(i for i in "ab") == ["a", "b"]
+
+
+def test_escaped_surrogates_do_not_overwrite_literal_escape_keys():
+    raw = {"\udcff": "invalid byte", r"\udcff": "literal", r"\\udcff": "escaped", "猫": ["\udc80"]}
+    converted = to_jsonable(raw)
+    assert converted == {r"\\\udcff": "invalid byte", r"\udcff": "literal", r"\\udcff": "escaped", "猫": [r"\udc80"]}
+    assert list(converted.values()) == ["invalid byte", "literal", "escaped", [r"\udc80"]]
+    assert utf8_safe(converted) == converted
+    json_text(converted).encode("utf-8")
+
+
+def test_surrogate_escaping_preserves_text_across_chunks():
+    raw = "日" * 65_535 + "\udcff\udc80" + "語" * 140_000 + "\udc81"
+    assert to_jsonable(raw) == raw.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def test_text_limit_counts_each_cached_escape_and_disambiguated_key(monkeypatch):
+    raw = "\udcff"
+    data = [{raw: raw, r"\udcff": raw}] * 2
+    # Each row has 7 + 6 key characters and 6 + 6 value characters.
+    monkeypatch.setattr(serialize, "MAX_RESULT_CHARS", 50)
+    stats = IterationStats()
+    output = to_jsonable(data, iterations=stats)
+    assert stats.chars == 50
+    assert output == [{r"\\udcff": r"\udcff", r"\udcff": r"\udcff"}] * 2
+    assert output[0][r"\udcff"] is output[1][r"\udcff"]
+    monkeypatch.setattr(serialize, "MAX_RESULT_CHARS", 49)
+    with pytest.raises(MechaError, match="RESULT_TOO_LARGE"):
+        to_jsonable(data)
+
+
+def test_repeated_escaped_text_over_limit_preserves_last_result(run, monkeypatch):
+    monkeypatch.setattr(serialize, "MAX_RESULT_CHARS", 100)
+    assert run("42")["result"] == 42
+    reply = run(r"['\udc80' * 5] * 10")
+    assert reply["error"]["type"] == "RESULT_TOO_LARGE"
+    assert run("_")["result"] == 42
+
+
+@pytest.mark.parametrize("data", [{1: "integer", "1": "text"}, {"41": "hex", b"A": "bytes"}])
+def test_distinct_keys_with_the_same_json_name_are_rejected(data):
+    with pytest.raises(MechaError, match="RESULT_KEY_COLLISION"):
+        to_jsonable(data)
+
+
+def test_budget_measures_escaped_characters_without_encoding_the_whole_result(monkeypatch):
+    row = '日\n\t\b\r\f\0\x01\\"' * 80
+    data = to_jsonable([row] * 128)
+    assert all(item is row for item in data)
+    value = {"rows": data, "extra": [-4, 1.5, True, None, "漢字"]}
+    size = len(json_text(value))
+
+    def no_container_dump(item):
+        assert not isinstance(item, (list, dict))
+        return json_text(item)
+
+    monkeypatch.setattr(serialize, "json_text", no_container_dump)
+    shown, info = fit_to_budget(value, 256)
+    assert info["total_chars"] == size
+    assert len(json_text(shown)) <= 256
+
+
+def test_chunked_string_sizes_and_large_negative_integers():
+    number = -(1 << 16_384)
+    value = to_jsonable({"long": "日" * 8191 + '\n\0"語' * 5000, number: [number]})
+    assert value[hex(number)] == [hex(number)]
+    shown, info = fit_to_budget(value, 256)
+    assert info["total_chars"] == len(json_text(value))
+    assert len(json_text(shown)) <= 256
+    assert info["omitted_keys_more"] == 1
+
+
+def test_iteration_limit_and_display_budget_are_independent(run, monkeypatch):
+    monkeypatch.setattr(serialize, "MAX_ITERATED_ITEMS", 100)
+    reply = run("iter(range(105))", max_output_chars=200)
+    info = reply["truncated"]
+    assert info["iteration_limit"] == info["kept_items"] == 100
+    assert info["has_more"] and info["limited_iterators"] == 1
+    assert "total_items" not in info and "full value" not in info["hint"]
+    assert info["shown_items"] == len(reply["result"]) < 100
+    assert "first 100 items" in render_execution(reply)
+    assert run("len(_), _[-1]")["result"] == [100, 99]
+    assert "truncated" not in run("iter(range(100))")
+
+
+def test_iteration_limit_alone_and_nested_iterators(run, monkeypatch):
+    monkeypatch.setattr(serialize, "MAX_ITERATED_ITEMS", 2)
+    one = run("(i for i in range(3))")
+    assert one["result"] == [0, 1] and one["truncated"]["has_more"]
+    assert one["truncated"]["shown_items"] == 2
+    nested = run("{'rows': [iter(range(3)), iter(range(4))]}")
+    assert nested["result"] == {"rows": [[0, 1], [0, 1]]}
+    assert nested["truncated"]["limited_iterators"] == 2
+    assert "first 2 items" in render_execution(nested)
+    assert run("_['rows'][1][-1]")["result"] == 1
+    # A range itself can still be sliced past the conversion limit.
+    assert "original range" in run("range(8)")["truncated"]["hint"]
+    assert run("_[7]")["result"] == 7
+
+
+def test_per_result_limit_stops_nested_iteration_and_keeps_edit_state(run, monkeypatch):
+    monkeypatch.setattr(serialize, "MAX_RESULT_ITEMS", 30)
+    assert run("42")["result"] == 42
+    result = run("""
+        def rows():
+            try:
+                for i in range(100):
+                    yield iter(range(10))
+            finally:
+                print('closed')
+        db.write('first', lambda: None)
+        rows()
+    """)
+    assert result["status"] == "error" and result["error"]["type"] == "RESULT_TOO_LARGE"
+    assert result["modified"] and result["changes"][0]["example"] == "first"
+    assert result["stdout"] == "closed\n"
+    assert run("_")["result"] == 42
+
+
+def test_text_limit_covers_nested_hex_data_and_keys(monkeypatch):
+    monkeypatch.setattr(serialize, "MAX_RESULT_CHARS", 8)
+    data = memoryview(b"1234").cast("H")
+    assert to_jsonable(data) == "31323334"
+    for value in ({"a": data}, [b"ab", bytearray(b"cde")], ["abc", ["uvwxyz"]], 1 << 4096, "\udcff" * 2):
+        with pytest.raises(MechaError, match="RESULT_TOO_LARGE"):
+            to_jsonable(value)
+
+
+def test_repeated_immutable_values_share_conversion_work(monkeypatch):
+    monkeypatch.setattr(serialize, "MAX_ITERATED_ITEMS", 100)
+    monkeypatch.setattr(serialize, "MAX_RESULT_ITEMS", 200)
+    stats = IterationStats()
+    repeated = [range(101)] * 8 + [b"x" * 8192] * 8
+    converted = to_jsonable(repeated, iterations=stats)
+    assert all(row is converted[0] for row in converted[:8])
+    assert all(row is converted[-1] for row in converted[8:])
+    shown, info = fit_to_budget(converted, 256, iterations=stats)
+    assert info["limited_iterators"] == 8
+    assert info["total_chars"] == len(json_text(converted))
+    assert 0 < len(shown[0]) < 100 and len(json_text(shown)) <= 256
+
+
+def test_separate_ranges_are_independent_in_the_iterator_snapshot(run):
+    assert run("iter([range(3), range(3)])")["result"] == [[0, 1, 2], [0, 1, 2]]
+    assert run("_[0][0] = 42\n_[1][0]")["result"] == 0
+
+
+def test_cancel_is_checked_during_nested_iteration_and_closes_generator():
+    seen = []
+
+    def rows():
+        try:
+            for index in range(10):
+                seen.append(index)
+                yield range(serialize.CHECK_INTERVAL * 2)
+        finally:
+            seen.append("closed")
+
+    def cancel():
+        if seen:
+            raise ExecutionInterrupted("cancelled")
+
+    with pytest.raises(ExecutionInterrupted, match="cancelled"):
+        to_jsonable(rows(), iterations=IterationStats(check_cancelled=cancel))
+    assert seen == [0, "closed"]
+
+
+@pytest.mark.parametrize("value", [[0] * 4096, "x" * 32_768], ids=["items", "string"])
+def test_deadline_is_checked_while_measuring_json(monkeypatch, value):
+    clock = iter([1.0, 3.0])
+    monkeypatch.setattr(serialize, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    with pytest.raises(ExecutionInterrupted, match="timeout"):
+        fit_to_budget(value, 256, iterations=IterationStats(deadline=2.0))
 
 
 def test_type_label():
@@ -136,6 +343,27 @@ def test_nested_big_value_in_a_dict_is_cut_and_small_keys_survive():
     assert shown["count"] == 3
     assert info["cut_values"]["items"]["total_items"] == 5000
     assert len(shown["items"]) < 5000
+
+
+def test_oversize_keys_are_bounded_in_the_result_and_the_omission_notice(run):
+    reply = run("{'a'*2000: 1, 'b'*2000: 2, 'short': 3}", max_output_chars=256)
+    assert reply["result"] == {"short": 3}
+    assert reply["truncated"]["omitted_keys_more"] == 2
+    assert len(json_text(reply["truncated"])) < 256
+    assert "2 keys omitted" in render_execution(reply)
+    assert run("_['a'*2000] + _['b'*2000]")["result"] == 3
+    value = {str(i) * 30: "huge" * 100 for i in range(200)}
+    shown, info = fit_to_budget(value, 256)
+    assert len(json_text(shown)) <= 256
+    assert len(json_text(info["omitted_keys"])) <= 256
+    assert len(shown) + len(info["omitted_keys"]) + info["omitted_keys_more"] == len(value)
+
+
+def test_cut_dict_values_account_for_json_escaping():
+    value = {"normal": ['"\x00\\\n' * 500]}
+    shown, info = fit_to_budget(value, 200)
+    assert len(json_text(shown)) <= 200
+    assert info["cut_values"]["normal"]["first_item"]["kind"] == "string"
 
 
 def test_bounded_text_keeps_head_and_tail():

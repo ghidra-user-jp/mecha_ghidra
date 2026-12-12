@@ -17,9 +17,9 @@ the human's may join Mecha's:
   The GUI takes and releases that lock on the Swing thread, so the check
   made there cannot be overtaken by it;
 * **the whole section runs on the Swing thread**, where the human's GUI edits
-  also run, so they cannot land inside it.  The section checks for idle again
-  there: a GUI command leaves a short background transaction behind, and a
-  section that finds it waits and tries again;
+  also run. The last idle check and transaction start share Ghidra's transaction
+  manager monitor. Undo holds that same monitor from checking the name through
+  undoing the step. Neither operation can be overtaken by a background commit;
 * **Python exceptions never cross JPype**: what the section's code raises is
   caught on the Swing thread, the transaction is rolled back there, and the
   exception is raised again on the calling thread;
@@ -41,16 +41,21 @@ from __future__ import annotations
 import sys
 import threading
 import time
-from typing import Any, Callable, TypeVar
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any, Callable, TypeVar, cast
 
 from mecha_ghidra.config import STREAM_CAPTURE_CHARS
 from mecha_ghidra.errors import GUI_UNSUPPORTED, WRITE_SECTION, ExecutionInterrupted, MechaError
 from mecha_ghidra.gui.edt import modal_dialog_titles
-from mecha_ghidra.runtime.backend import TRANSACTION_PREFIX, TransactionOutcome
+from mecha_ghidra.runtime.backend import CancelProbe, TransactionOutcome, undo_steps
 from mecha_ghidra.runtime.interrupt import USER_FILENAME_PREFIX
 from mecha_ghidra.runtime.streams import BoundedText, install_routing
 
 T = TypeVar("T")
+# Validate the tab before taking the manager monitor. The returned callback
+# checks for invalidation without acquiring Ghidra's file system lock.
+_ValidateTarget = Callable[[], Callable[[], None]]
 
 PROGRAM_BUSY = "PROGRAM_BUSY"
 TRANSACTION_NOT_COMMITTED = "TRANSACTION_NOT_COMMITTED"
@@ -64,7 +69,11 @@ _CANCEL_CHECK_SECONDS = 0.05
 # What ``blocked_by`` answers for a program under Ghidra's modification lock (compared by identity).
 LOCK = "Ghidra's lock"
 
-CancelProbe = Callable[[], "str | None"]
+
+def check_cancelled(cancel: CancelProbe | None) -> None:
+    reason = cancel() if cancel is not None else None
+    if reason is not None:
+        raise ExecutionInterrupted(reason)
 
 
 def open_transaction(program: Any) -> str | None:
@@ -112,7 +121,7 @@ def busy_error(program: Any, blocker: str, *, nothing: str = "changed", cannot_w
 
 
 class _SwingEdt:
-    """The real Swing thread (tests pass a fake with the same two methods)."""
+    """The real Swing thread and the monitor Ghidra uses for transaction changes."""
 
     @staticmethod
     def is_edt() -> bool:
@@ -125,6 +134,45 @@ class _SwingEdt:
         from mecha_ghidra.gui import edt
 
         return edt.run_on_edt(function)
+
+    @staticmethod
+    def lock_for_save(program: Any) -> bool:
+        # PyGhidra exposes DomainObjectAdapter.getLock() as a property named
+        # "lock". Use the interface that only declares the modification lock.
+        import jpype
+        from ghidra.framework.model import DomainObject
+
+        return bool(jpype.JObject(program, DomainObject).lock("Mecha: save"))
+
+    @staticmethod
+    @contextmanager
+    def transaction_guard(program: Any) -> Iterator[None]:
+        """Exclude other threads' transaction starts, commits, locks and undo operations.
+
+        In Ghidra 12.2 these synchronize on the transaction manager. DomainObject.undoLock
+        is unused and program.lock() itself prevents undo. The manager accessor is package
+        private. Refuse the operation if the same monitor cannot be established.
+        """
+        import jpype
+        from ghidra.framework.data import DomainObjectAdapterDB
+
+        try:
+            accessor = DomainObjectAdapterDB.class_.getDeclaredMethod("getTransactionManager")
+            accessor.setAccessible(True)
+            manager = accessor.invoke(program)
+            guard = jpype.synchronized(manager)
+        except Exception as exc:
+            raise unsupported(
+                "Cannot obtain Ghidra's transaction manager for this program.",
+                "Use Ghidra to edit or undo. The server could not guard this operation.",
+            ) from exc
+        with guard:
+            if accessor.invoke(program) != manager or program.getSynchronizedDomainObjects() is not None:
+                raise unsupported(
+                    "The program's transaction manager changed or is shared with another domain object.",
+                    "Use Ghidra to edit or undo while transactions are synchronized.",
+                )
+            yield
 
 
 class _CancelTrace:
@@ -176,9 +224,30 @@ class _Section:
         self.value: Any = None
         self.error: BaseException | None = None
         self.info: Any = None
+        self.transaction: int
         self.stdout = BoundedText(STREAM_CAPTURE_CHARS)
         self.stderr = BoundedText(STREAM_CAPTURE_CHARS)
         self._captured = False
+
+    def begin(self, program: Any, description: str) -> None:
+        """Check ownership before the guard is released and before any user code runs."""
+        self.transaction = program.startTransaction(description)
+        try:
+            self.info = program.getCurrentTransactionInfo()
+            if (
+                self.info is None
+                or str(self.info.getDescription()) != description
+                or [str(name) for name in self.info.getOpenSubTransactions()] != [description]
+            ):
+                raise MechaError(
+                    PROGRAM_BUSY,
+                    "Could not start an independent transaction. Nothing was changed.",
+                    hint="Wait for the other transaction to finish and retry.",
+                )
+        except BaseException:
+            # Ending a joined entry with False would abort the other thread's changes.
+            program.endTransaction(self.transaction, True)
+            raise
 
     def capture(self) -> None:
         """Collect ``print`` output of the section's code: on the Swing thread it has no capture of its own."""
@@ -223,58 +292,89 @@ class WriteBoundary:
         if deadline is None:
             deadline = time.monotonic() + self.idle_timeout
         while True:
+            check_cancelled(cancel)
             blocker = blocked_by(program)
             if blocker is None:
                 return
-            reason = cancel() if cancel is not None else None
-            if reason is not None:
-                raise ExecutionInterrupted(reason)
             if time.monotonic() >= deadline:
                 raise busy_error(program, blocker)
             self._sleep(POLL_SECONDS)
 
-    def when_idle(self, program: Any, body: Callable[[], T], cancel: CancelProbe | None = None) -> T:
-        """Run ``body`` on the Swing thread once the program has no open transaction and no lock."""
-        if self._edt.is_edt():
-            # Already inside a section (it writes to a second program): the Swing thread cannot wait
-            # for another thread's transaction or for the lock, and must never join or block on them.
+    @contextmanager
+    def save_lock(self, program: Any) -> Iterator[str | None]:
+        """Reserve an idle program on Swing, or yield the reason saving must wait."""
+        with self._edt.transaction_guard(program):
             blocker = blocked_by(program)
+            if blocker is None and not self._edt.lock_for_save(program):
+                blocker = blocked_by(program) or LOCK
+        # Ghidra's save task runs on another thread and takes its own nested
+        # modification lock. Never hold the transaction manager monitor across it.
+        try:
+            yield blocker
+        finally:
+            if blocker is None:
+                program.unlock()
+
+    def when_idle(
+        self,
+        program: Any,
+        body: Callable[[], T],
+        cancel: CancelProbe | None = None,
+        *,
+        validate: _ValidateTarget | None = None,
+        begin: Callable[[], None] | None = None,
+    ) -> T:
+        """Run the guarded undo or transaction start on Swing. Release the guard before user code."""
+
+        def attempt() -> tuple[str | None, T | None]:
+            # A tab can disappear, change files or outlive the call while this work waits for Swing.
+            recheck = validate() if validate is not None else None
+            with self._edt.transaction_guard(program):
+                blocker = blocked_by(program)
+                check_cancelled(cancel)
+                if blocker is not None:
+                    return blocker, None
+                if recheck is not None:
+                    recheck()
+                if begin is None:
+                    return None, body()
+                begin()
+            return None, body()
+
+        if self._edt.is_edt():
+            # The Swing thread cannot wait for another thread's transaction or for the lock.
+            blocker, value = attempt()
             if blocker is not None:
                 raise busy_error(program, blocker, cannot_wait=True)
-            return body()
+            return cast(T, value)
         deadline = time.monotonic() + self.idle_timeout
         while True:
             self.wait_until_idle(program, deadline, cancel)
-            attempt: dict[str, Any] = {}
-
-            def run(attempt: dict[str, Any] = attempt) -> None:
-                blocker = blocked_by(program)
-                if blocker is not None:
-                    attempt["busy"] = blocker
-                    return
-                attempt["value"] = body()
-
-            self._edt.run(run)
-            if "busy" not in attempt:
-                return attempt.get("value")  # type: ignore[return-value]
+            blocker, value = self._edt.run(attempt)
+            if blocker is None:
+                return cast(T, value)
             # A GUI command's background transaction was open, or a save prompt had taken the lock,
             # by the time the Swing thread got to us: wait again, up to the same deadline.
             if time.monotonic() >= deadline:
-                raise busy_error(program, attempt["busy"])
+                raise busy_error(program, blocker)
             self._sleep(POLL_SECONDS)
 
     # ------------------------------------------------------------------ writes
 
     def transact(
-        self, program: Any, description: str, fn: Callable[[], T], *, cancel: CancelProbe | None = None
+        self,
+        program: Any,
+        description: str,
+        fn: Callable[[], T],
+        *,
+        cancel: CancelProbe | None = None,
+        validate: _ValidateTarget | None = None,
     ) -> tuple[T, TransactionOutcome]:
         """Run ``fn`` in one transaction on the Swing thread; roll it back if ``fn`` raises."""
         on_edt = self._edt.is_edt()
         section = _Section(threading.get_ident(), None if on_edt else install_routing())
 
         def run() -> _Section:
-            transaction = program.startTransaction(description)
-            section.info = program.getCurrentTransactionInfo()
             succeeded = False
             try:
                 section.capture()
@@ -286,17 +386,17 @@ class WriteBoundary:
             finally:
                 section.release()
                 try:
-                    program.endTransaction(transaction, succeeded)
+                    program.endTransaction(section.transaction, succeeded)
                 except BaseException as exc:
                     if section.error is None:
                         section.error = exc
             return section
 
-        self.when_idle(program, run, cancel)
+        self.when_idle(program, run, cancel, validate=validate, begin=lambda: section.begin(program, description))
         section.replay()
         if section.error is not None:
             raise section.error
-        status = self._settled_status(section.info, wait=not on_edt)
+        status, changed = self._settled_status(program, section.info, wait=not on_edt)
         if status != "COMMITTED":
             raise MechaError(
                 TRANSACTION_NOT_COMMITTED,
@@ -309,34 +409,37 @@ class WriteBoundary:
                 ),
                 details={"transaction": description, "status": status},
             )
-        return section.value, TransactionOutcome(committed=True, changed=bool(section.info.hasCommittedDBTransaction()))
+        return section.value, TransactionOutcome(committed=True, changed=changed)
 
-    def _settled_status(self, info: Any, *, wait: bool) -> str:
+    def _settled_status(self, program: Any, info: Any, *, wait: bool) -> tuple[str, bool]:
         """The transaction's final status; a joined entry that is still open gets a moment to end."""
         if info is None:
-            return "UNKNOWN"
+            return "UNKNOWN", False
         deadline = time.monotonic() + self.settle_timeout
-        status = str(info.getStatus())
-        while wait and status.startswith("NOT_DONE") and time.monotonic() < deadline:
+        while True:
+            # The last participant sets COMMITTED before flushing the database
+            # and marking the checkpoint, all under the manager's monitor.
+            with self._edt.transaction_guard(program):
+                status = str(info.getStatus())
+                if status == "COMMITTED":
+                    return status, bool(info.hasCommittedDBTransaction())
+            if not wait or not status.startswith("NOT_DONE") or time.monotonic() >= deadline:
+                return status, False
             self._sleep(POLL_SECONDS)
-            status = str(info.getStatus())
-        return status
 
-    def undo(self, program: Any, steps: int, *, cancel: CancelProbe | None = None) -> list[str]:
+    def undo(
+        self,
+        program: Any,
+        steps: int,
+        *,
+        cancel: CancelProbe | None = None,
+        validate: _ValidateTarget | None = None,
+        completed: list[str] | None = None,
+    ) -> list[str]:
         """Undo up to ``steps`` of Mecha's own steps, newest first; stop at the first that is not Mecha's."""
-        return self.when_idle(program, lambda: _undo_steps(program, steps), cancel)
 
-
-def _undo_steps(program: Any, steps: int) -> list[str]:
-    undone: list[str] = []
-    for _ in range(max(0, steps)):
-        if not program.canUndo():
-            break
-        name = str(program.getUndoName())
-        if not name.startswith(TRANSACTION_PREFIX):
-            if undone:
-                break
-            raise MechaError(
+        def refusal(name: str) -> MechaError:
+            return MechaError(
                 "UNDO_REFUSED",
                 f"the next undo step is {name!r}, which this server did not make",
                 hint=(
@@ -345,9 +448,11 @@ def _undo_steps(program: Any, steps: int) -> list[str]:
                 ),
                 details={"next_undo": name},
             )
-        program.undo()
-        undone.append(name[len(TRANSACTION_PREFIX) :])
-    return undone
+
+        def run() -> list[str]:
+            return undo_steps(program, steps, cancel=cancel, completed=completed, refusal=refusal)
+
+        return self.when_idle(program, run, cancel, validate=validate)
 
 
 def refuse_in_section(what: str) -> MechaError:
@@ -371,6 +476,7 @@ __all__ = [
     "WriteBoundary",
     "blocked_by",
     "busy_error",
+    "check_cancelled",
     "open_transaction",
     "refuse_in_section",
     "unsupported",

@@ -29,7 +29,7 @@ def test_the_same_file_is_not_imported_twice(ghidra, opened, tmp_path):
     assert [item["path"] for item in ghidra.backend.project_files()].count("/WinHelloCPP.exe") == 1
     by_project_path = open_with(ghidra.workspace, path="/WinHelloCPP.exe")
     assert by_project_path["already_open"] is True
-    assert ghidra.backend.locate(OpenSpec(path="WinHelloCPP.exe")) == "/WinHelloCPP.exe"
+    assert ghidra.backend.locate(OpenSpec(path="WinHelloCPP.exe")).key == "/WinHelloCPP.exe"
 
 
 def test_listing_names_the_project_and_its_files(ghidra, opened):
@@ -91,7 +91,12 @@ def test_a_cancelled_analysis_is_not_marked_analysed(ghidra, tmp_path):
         if job.result["status"] == "ok":
             pytest.skip("analysis finished before the cancel arrived")
         assert job.result["status"] == "cancelled"
-        session = workspace.resolve(None)
+        with pytest.raises(MechaError, match="PROGRAM_NOT_OPEN"):
+            workspace.resolve(None)
+        assert job.program not in workspace.sessions
+        reopened = open_with(workspace, path=job.program, analyze=False)
+        assert reopened["status"] == "ok" and not reopened.get("imported")
+        session = workspace.resolve(job.program)
         assert ghidra.backend.describe(session.handle)["analyzed"] is False
         assert session.handle.program.getCurrentTransactionInfo() is None
     finally:
@@ -114,3 +119,55 @@ def test_opening_the_project_leaves_the_users_ghidra_preferences_alone(ghidra, o
     project = str(ghidra.backend.project_dir / ghidra.backend.project_name)
     for key in ("LastOpenedProject", "RecentProjects"):
         assert project not in str(Preferences.getProperty(key) or ""), key
+
+
+def test_recovery_after_a_disconnect_save_error_can_discard_edits(ghidra, tmp_path, monkeypatch):
+    binary = tmp_path / "disconnect-recovery.bin"
+    binary.write_bytes(b"Test disconnect with a transient save failure.")
+    backend = ghidra.backend
+    workspace = Workspace(backend, ghidra.settings, JobRegistry())
+
+    def acquire(client, spec):
+        job = workspace.jobs.create("open_program", spec.path)
+        job.owner = client
+        workspace.start_open(spec, job)
+        assert job.done.wait(60) and job.result["status"] == "ok", job.result
+        return workspace.resolve(None, client)
+
+    def run(client, session, code):
+        job = workspace.jobs.create("execute", session.key)
+        job.owner = client
+        assert session.submit(job, session.execute(code, timeout=15, max_output_chars=500), wait=2)
+        assert job.done.wait(30) and job.result["status"] == "ok", job.result
+        return job.result
+
+    try:
+        owner = workspace.client("one")
+        spec = OpenSpec(str(binary), analyze=False, language="x86:LE:32:default", loader="BinaryLoader")
+        session = acquire(owner, spec)
+        key = session.key
+        assert run(owner, session, "private = 7\ndb.set_comment(0, 'discard me')")["unsaved"]
+
+        def fail(*args):
+            raise MechaError("SAVE_REFUSED", "transient save failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(type(backend), "save", fail)
+            workspace.release_client(owner.id)
+        replacement = workspace.client(owner.id)
+        assert acquire(replacement, OpenSpec(key, analyze=False)) is session
+        assert run(replacement, session, "'private' in globals(), db.comments(0)")["result"] == [
+            False,
+            {"eol": "discard me"},
+        ]
+        assert "discarded" in workspace.close(None, False, replacement)["note"]
+    finally:
+        workspace.shutdown()
+
+    workspace = Workspace(backend, ghidra.settings, JobRegistry())
+    try:
+        reader = workspace.client("reader")
+        reopened = acquire(reader, OpenSpec(key, analyze=False))
+        assert run(reader, reopened, "db.comments(0)")["result"] == {}
+    finally:
+        workspace.shutdown()

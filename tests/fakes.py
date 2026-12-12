@@ -7,7 +7,15 @@ import time
 from typing import Any, Callable
 
 from mecha_ghidra.errors import ExecutionInterrupted, MechaError
-from mecha_ghidra.runtime.backend import Capabilities, OpenSpec, ProgramHandle, TransactionOutcome
+from mecha_ghidra.runtime.backend import (
+    CancelProbe,
+    Capabilities,
+    LocatedProgram,
+    OpenSpec,
+    OpenTarget,
+    ProgramHandle,
+    TransactionOutcome,
+)
 
 
 class FakeMonitor:
@@ -78,9 +86,14 @@ class FakeBackend:
     def project_files(self) -> list[dict[str, Any]]:
         return [{"path": key, "type": "Program"} for key in self.files]
 
-    def locate(self, spec: OpenSpec) -> str | None:
+    def locate(self, spec: OpenSpec, *, check_cancelled: Callable[[], None] | None = None) -> LocatedProgram:
         key = "/" + spec.path.rsplit("/", 1)[-1]
-        return key if key in self.files else None
+        return LocatedProgram(key)
+
+    def open_located(
+        self, spec: OpenSpec, target: OpenTarget, monitor: Any, phase: Callable[[str], None]
+    ) -> ProgramHandle:
+        return self.open_program(spec, monitor, phase)
 
     def open_program(self, spec: OpenSpec, monitor: Any, phase: Callable[[str], None]) -> ProgramHandle:
         if self.open_error is not None:
@@ -96,13 +109,14 @@ class FakeBackend:
     def is_open(self, handle: ProgramHandle) -> bool:
         return not handle.program.closed
 
-    def analyze(self, handle: ProgramHandle, monitor: Any, *, force: bool = False) -> None:
+    def analyze(self, handle: ProgramHandle, monitor: Any, *, force: bool = False) -> bool:
         if handle.program.analyzed and not force:
-            return
+            return False
         if self.analysis_seconds and monitor.wait(self.analysis_seconds):
             raise ExecutionInterrupted("cancelled")
         handle.program.analyzed = True
         handle.program.changed = True
+        return True
 
     def save(self, handle: ProgramHandle, monitor: Any) -> None:
         handle.program.saved += 1
@@ -152,10 +166,17 @@ class FakeBackend:
         self.leaked = None
         return names
 
-    def undo(self, handle: ProgramHandle, steps: int) -> list[str]:
-        undone = []
+    def undo(
+        self,
+        handle: ProgramHandle,
+        steps: int,
+        *,
+        cancel: CancelProbe | None = None,
+        completed: list[str] | None = None,
+    ) -> list[str]:
+        undone = [] if completed is None else completed
         for _ in range(steps):
-            if not self.undo_stack:
+            if not self.undo_stack or (cancel is not None and cancel() is not None):
                 break
             undone.append(self.undo_stack.pop().removeprefix("Mecha: "))
         return undone

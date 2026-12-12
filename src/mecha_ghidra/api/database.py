@@ -11,23 +11,48 @@ Design rules:
 
 from __future__ import annotations
 
+import dataclasses
+import inspect
+import traceback
+from collections import OrderedDict, UserDict, defaultdict
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import ExitStack
+from itertools import chain
 from typing import Any, Callable, TypeVar
 
 from mecha_ghidra.api.decompiler import Decompiler
 from mecha_ghidra.api.functions import Function, Functions, compile_pattern
 from mecha_ghidra.api.memory import find_bytes, parse_pattern, read_bytes
-from mecha_ghidra.api.models import Data, Instruction, ProgramInfo, Segment, String, Symbol, Xref
-from mecha_ghidra.api.refs import Address, Ref, Refs, address_to_int, as_list, is_java, to_address, to_function
+from mecha_ghidra.api.models import Data, DataType, Instruction, ProgramInfo, Segment, String, Symbol, Variable, Xref
+from mecha_ghidra.api.refs import (
+    Address,
+    Ref,
+    Refs,
+    address_to_int,
+    as_list,
+    check_write_address,
+    checked_raw,
+    explicit_address,
+    is_java,
+    named_symbol,
+    to_address,
+    to_function,
+)
 from mecha_ghidra.api.strings import StringTable, strings_referenced_by
 from mecha_ghidra.api.types import Types, data_model
 from mecha_ghidra.api.xrefs import references_from, references_to
 from mecha_ghidra.errors import NOT_CONFIGURED, MechaError
+from mecha_ghidra.runtime.serialize import CHECK_INTERVAL, close_result
 
 T = TypeVar("T")
 
 DEFAULT_DISASSEMBLE_COUNT = 32
 MAX_CALLGRAPH_NODES = 2_000
 _COMMENT_KINDS = {"eol": "EOL", "pre": "PRE", "post": "POST", "plate": "PLATE", "repeatable": "REPEATABLE"}
+# Only these exact model types have known, synchronous wire conversions.
+# Subclasses may override to_wire() with arbitrary deferred work.
+_WRITE_MODELS = (Data, DataType, Function, Instruction, ProgramInfo, Segment, String, Symbol, Variable, Xref)
+_SEQUENCES = (list, tuple, set, frozenset)
 
 
 def _comment_type(kind: str) -> Any:
@@ -41,6 +66,107 @@ def _comment_type(kind: str) -> Any:
             hint="Kinds: eol, pre, post, plate, repeatable. Function header comments: db.function(ref).set_comment(text).",
         )
     return getattr(CommentType, _COMMENT_KINDS[key])
+
+
+def _custom_traversal(value: Any) -> bool:
+    """Only inspect containers whose traversal can be repeated after the transaction."""
+    cls = type(value)
+    if cls is dict or cls in _SEQUENCES:
+        return False
+    if isinstance(value, Mapping):
+        # Mapping.items() can delegate to arbitrary __iter__ and __getitem__
+        # methods. Even a dict subclass can shadow items on the instance.
+        if cls is UserDict:
+            return type(value.data) is not dict or "items" in vars(value)
+        if not isinstance(value, dict):
+            return True
+        base = next(t for t in (OrderedDict, defaultdict, dict) if isinstance(value, t))
+        if inspect.getattr_static(value, "items", None) is not base.items:
+            return True
+    elif isinstance(value, _SEQUENCES):
+        base = next(t for t in _SEQUENCES if isinstance(value, t))
+    else:
+        return False
+    # The serializer also reads len() to label the result. Allow inherited built-in slots.
+    return (
+        cls.__iter__ is not base.__iter__
+        or cls.__len__ is not base.__len__
+        or cls.__getattribute__ is not base.__getattribute__
+    )
+
+
+def _write_fields(value: Any) -> Iterator[Any]:
+    for field in dataclasses.fields(value):
+        if field.name != "raw" and not field.name.startswith("_"):
+            yield getattr(value, field.name)
+
+
+def _deferred_results(result: Any, check_cancelled: Callable[[], None]) -> Iterator[Any]:
+    """Find deferred work in the same containers the executor serializes, including mapping keys."""
+    # Stream children instead of copying a whole list or mapping before the
+    # next cancellation point. Count scalars and repeated references as well.
+    pending = [iter((result,))]
+    exhausted = object()
+    seen: set[int] = set()
+    steps = 0
+    while pending:
+        value = next(pending[-1], exhausted)
+        if value is exhausted:
+            pending.pop()
+            continue
+        steps += 1
+        if steps % CHECK_INTERVAL == 0:
+            check_cancelled()
+        if value is None or isinstance(value, (str, int, float, bytes, bytearray, memoryview)) or id(value) in seen:
+            continue
+        seen.add(id(value))
+        if isinstance(value, (Iterator, AsyncIterator)) or inspect.isawaitable(value):
+            yield value
+            continue
+        if _custom_traversal(value):
+            yield value
+            continue
+        # Invoking a custom converter now to inspect its return would run it
+        # twice. Ask the caller to convert explicitly inside the transaction.
+        if (
+            type(value) not in _WRITE_MODELS
+            and not isinstance(value, type)
+            and callable(getattr(value, "to_wire", None))
+        ):
+            yield value
+        if isinstance(value, Mapping):
+            pending.append(chain.from_iterable(value.items()))
+        elif isinstance(value, _SEQUENCES):
+            pending.append(iter(value))
+        elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+            pending.append(_write_fields(value))
+
+
+def _validate_write_result(result: T, check_cancelled: Callable[[], None]) -> T:
+    # Close all discovered generators before rollback, even if scanning is
+    # cancelled or another generator fails during cleanup. A later implicit
+    # finalizer for an unvisited generator has no permission to start edits.
+    with ExitStack() as cleanup:
+        deferred = False
+        for value in _deferred_results(result, check_cancelled):
+            deferred = True
+            cleanup.callback(close_result, value)
+        if deferred:
+            raise MechaError(
+                "BAD_ARGUMENT",
+                "db.write requires a synchronous callback that finishes its work before returning",
+                hint="Collect iterators and custom containers into a plain list or dict and call custom to_wire() methods inside the callback.",
+            )
+    return result
+
+
+def _rename_target(program: Any, text: str) -> Any:
+    """Keep secondary labels intact instead of resolving them to their primary symbol's address."""
+    address = explicit_address(program, text)
+    if address is not None:
+        return address
+    symbol = named_symbol(program, text)
+    return symbol if symbol is not None else text
 
 
 class Database:
@@ -104,6 +230,7 @@ class Database:
         return high
 
     def dispose(self) -> None:
+        self._string_table.clear()
         self._decompiler.dispose()
 
     def __repr__(self) -> str:
@@ -183,62 +310,95 @@ class Database:
         if single:
             return self._decompiler.c_code(to_function(program, items[0]), timeout)
         decompiled: dict[str, str] = {}
+        suffixes: dict[str, int] = {}
         for item in items:
             self._context.check_cancelled()
+            raw = None
             try:
                 raw = to_function(program, item)
                 code = self._decompiler.c_code(raw, timeout)
             except MechaError as exc:
-                decompiled[str(getattr(item, "name", item))] = f"/* {exc.code}: {exc.message} */"
-                continue
-            name = str(raw.getName())
-            decompiled[name if name not in decompiled else f"{name}@{raw.getEntryPoint()}"] = code
+                code = f"/* {exc.code}: {exc.message} */"
+            if raw is not None:
+                name = str(raw.getName())
+                if name in decompiled:
+                    name = f"{name}@{raw.getEntryPoint()}"
+            else:
+                try:
+                    name = str(getattr(item, "name", item))
+                except Exception:  # A stale model or huge integer can fail even when formatted as a key.
+                    name = type(item).__name__
+            key = name
+            if key in decompiled:
+                suffix = suffixes.get(name, 2)
+                while f"{name}#{suffix}" in decompiled:
+                    suffix += 1
+                key = f"{name}#{suffix}"
+                suffixes[name] = suffix + 1
+            decompiled[key] = code
         return decompiled
 
     def disassemble(self, ref: Ref, count: int | None = None) -> list[Instruction]:
-        """A whole function when ``ref`` names one or is its entry; else ``count`` instructions from ``ref``."""
+        """Without count, a whole function at its entry or 32 instructions elsewhere. Nonpositive counts return []."""
+        if count is not None and count <= 0:
+            return []
         program = self._context.program
-        raw = getattr(ref, "raw", ref)
+        raw = checked_raw(program, ref)
         function = raw if is_java(raw, "ghidra.program.model.listing.Function") else None
-        if function is None and isinstance(ref, str) and ref.strip()[:2].lower() != "0x":
-            try:
-                function = to_function(program, ref, containing=False)
-            except MechaError:
-                function = None
         if function is None:
             address = to_address(program, ref)
-            function = program.getFunctionManager().getFunctionAt(address) if count is None else None
+            if count is None or (isinstance(ref, str) and explicit_address(program, ref.strip()) is None):
+                function = program.getFunctionManager().getFunctionAt(address)
             if function is None:
                 from ghidra.program.model.address import AddressSet
 
-                tail = AddressSet(address, program.getMaxAddress())
-                return self._instructions_in(tail, count or DEFAULT_DISASSEMBLE_COUNT)
+                tail = AddressSet(address, address.getAddressSpace().getMaxAddress())
+                return self._instructions_in(tail, DEFAULT_DISASSEMBLE_COUNT if count is None else count)
         return self._instructions_in(function.getBody(), count)
 
     def callgraph(self, root: Ref, *, depth: int = 2, direction: str = "callees") -> dict[str, list[str]]:
-        """``{function: [neighbours]}`` out to ``depth`` levels; direction is 'callees' or 'callers'."""
+        """``{function: [neighbours]}`` out to ``depth`` levels ('callees' or 'callers'). Duplicate names use name@address."""
+        from collections import Counter
+
         if direction not in ("callees", "callers"):
             raise MechaError("BAD_DIRECTION", f"direction must be 'callees' or 'callers', got {direction!r}")
         monitor = self._monitor()
+        # Collect edges by entry point first. Even a leaf discovered at the last level
+        # may share a name with an earlier node, so label both ends after traversal.
         graph: dict[str, list[str]] = {}
         frontier = [to_function(self._context.program, root)]
-        seen = {str(frontier[0].getEntryPoint())}
+        names = {str(frontier[0].getEntryPoint()): str(frontier[0].getName())}
         for _level in range(max(0, depth)):
+            if not frontier:
+                break
             following = []
             for raw in frontier:
                 self._context.check_cancelled()
                 neighbours = (
                     raw.getCalledFunctions(monitor) if direction == "callees" else raw.getCallingFunctions(monitor)
                 )
-                ordered = sorted(neighbours, key=lambda item: str(item.getName()))
-                graph[str(raw.getName())] = [str(item.getName()) for item in ordered]
-                for item in ordered:
+                # Keep the expansion order deterministic when the node limit is reached.
+                targets = []
+                for item in sorted(neighbours, key=lambda fn: (str(fn.getName()), str(fn.getEntryPoint()))):
                     key = str(item.getEntryPoint())
-                    if key not in seen and len(seen) < MAX_CALLGRAPH_NODES:
-                        seen.add(key)
-                        following.append(item)
+                    targets.append(key)
+                    if key not in names:
+                        names[key] = str(item.getName())
+                        if len(names) <= MAX_CALLGRAPH_NODES:
+                            following.append(item)
+                graph[str(raw.getEntryPoint())] = targets
             frontier = following
-        return graph
+
+        counts = Counter(names.values())
+        used = set(names.values())
+        for key, name in names.items():
+            if counts[name] > 1:
+                label = f"{name}@{key}"
+                while label in used:  # a literal symbol may already have this spelling
+                    label += "@"
+                used.add(label)
+                names[key] = label
+        return {names[key]: sorted(names[target] for target in targets) for key, targets in graph.items()}
 
     # ------------------------------------------------------------------ strings, references, symbols
 
@@ -252,28 +412,20 @@ class Database:
         with_xrefs = []
         for string in found:
             self._context.check_cancelled()
-            with_xrefs.append(
-                String(
-                    address=string.address,
-                    value=string.value,
-                    length=string.length,
-                    type=string.type,
-                    xrefs=references_to(self, string),
-                    raw=string.raw,
-                )
-            )
+            with_xrefs.append(dataclasses.replace(string, xrefs=references_to(self, string)))
         return with_xrefs
 
     def xrefs_to(self, refs: Refs) -> list[Xref]:
-        """References to one ref or to each of a list: call sites of a function or import, users of a string or data."""
+        """Call sites of a function or import, or users of data. Each distinct target or data range is scanned once."""
         items, _single = as_list(refs)
         found: list[Xref] = []
+        seen: set[tuple[Any, Any]] = set()
         for item in items:
-            found.extend(references_to(self, item))
+            found.extend(references_to(self, item, seen=seen))
         return found
 
     def xrefs_from(self, refs: Refs) -> list[Xref]:
-        """References made by a function (its calls and data uses) or by one address; ``function`` names the target."""
+        """Calls and data uses from a function or address. ``function`` names the source function and ``target`` the destination symbol."""
         items, _single = as_list(refs)
         found: list[Xref] = []
         for item in items:
@@ -295,6 +447,8 @@ class Database:
 
     def symbols(self, pattern: str | None = None, *, limit: int | None = None) -> list[Symbol]:
         """Named symbols (functions, labels, imports) matching ``pattern``; auto-generated labels are skipped."""
+        if limit is not None and limit <= 0:
+            return []
         table = self._context.program.getSymbolTable()
         regex = compile_pattern(pattern) if pattern else None
         found: list[Symbol] = []
@@ -337,34 +491,38 @@ class Database:
         return None if raw is None else data_model(raw)
 
     def bytes(self, ref: Ref, size: int) -> bytes:
-        """``size`` bytes of memory starting at ``ref``."""
+        """Up to ``size`` bytes of memory starting at ``ref``. A partial read returns the available prefix."""
         return read_bytes(self._context.program, ref, size)
 
     def read_int(self, ref: Ref, size: int = 4, *, signed: bool = False) -> int:
-        """An integer of ``size`` bytes at ``ref`` in the program's byte order."""
+        """An integer in the program's byte order. A short read raises MEMORY_UNREADABLE."""
         order = "big" if self._context.program.getLanguage().isBigEndian() else "little"
-        return int.from_bytes(self.bytes(ref, size), order, signed=signed)
+        data = self.bytes(ref, size)
+        if len(data) != size:
+            raise MechaError(
+                "MEMORY_UNREADABLE",
+                f"expected {size} bytes for an integer, read only {len(data)}",
+                hint="Check the initialized range in db.segments or read the available bytes with db.bytes().",
+            )
+        return int.from_bytes(data, order, signed=signed)
 
     def read_cstring(self, ref: Ref, max_length: int = 1024) -> str:
         """A NUL-terminated string at ``ref`` (UTF-8, undecodable bytes replaced)."""
-        program = self._context.program
-        address = to_address(program, ref)
-        block = program.getMemory().getBlock(address)
-        available = max_length if block is None else min(max_length, int(block.getEnd().subtract(address)) + 1)
-        raw = self.bytes(address, max(0, available))
+        raw = self.bytes(ref, max(0, max_length))
         return raw.split(b"\x00", 1)[0].decode("utf-8", "replace")
 
-    def search_bytes(self, pattern: str | bytes, *, limit: int = 100) -> list[int]:
+    def search_bytes(self, pattern: str | bytes, *, limit: int = 100) -> list[int | str]:
         """Addresses where a byte pattern occurs; ``??`` matches any byte: ``'48 8b ?? 05'``."""
         values, mask = parse_pattern(pattern)
         return find_bytes(self._context, values, mask, limit, self._monitor())
 
-    def search_text(self, text: str, *, limit: int = 100) -> list[int]:
-        """Addresses of ``text`` in raw memory (UTF-8 and UTF-16); finds strings Ghidra did not define, as in Go and Rust."""
-        hits: set[int] = set()
-        for encoded in dict.fromkeys((text.encode("utf-8"), text.encode("utf-16-le"))):
+    def search_text(self, text: str, *, limit: int = 100) -> list[int | str]:
+        """Find raw UTF-8 text and UTF-16 text in the program's byte order, including strings Ghidra did not define."""
+        hits: set[int | str] = set()
+        utf16 = "utf-16-be" if self._context.program.getLanguage().isBigEndian() else "utf-16-le"
+        for encoded in dict.fromkeys((text.encode("utf-8"), text.encode(utf16))):
             hits.update(find_bytes(self._context, encoded, None, limit, self._monitor()))
-        return sorted(hits)[:limit]
+        return sorted(hits, key=lambda address: (isinstance(address, str), address))[:limit]
 
     def comments(self, ref: Ref) -> dict[str, str]:
         """Comments at ``ref`` by kind (eol, pre, post, plate, repeatable, and function at an entry)."""
@@ -390,23 +548,31 @@ class Database:
     # ------------------------------------------------------------------ writes
 
     def rename(self, ref: Ref, name: str) -> None:
-        """Rename the function or label at ``ref``; creates a label where there is none."""
+        """Rename an explicit symbol or named label, or the function or primary label at an address. Create a label if absent."""
         from ghidra.program.model.symbol import SourceType
 
         program = self._context.program
-        raw = getattr(ref, "raw", ref)
-        function = raw if is_java(raw, "ghidra.program.model.listing.Function") else None
-        if function is None:
-            try:
-                function = to_function(program, ref, containing=False)
-            except MechaError:
-                function = None
-        if function is not None:
-            Function(self, function).rename(name)
+        if isinstance(ref, str):
+            ref = _rename_target(program, ref.strip())
+        raw = checked_raw(program, ref)
+        if is_java(raw, "ghidra.program.model.symbol.Symbol"):
+            self._context.write(
+                f"rename {raw.getName()} to {name}",
+                lambda: checked_raw(program, ref).setName(name, SourceType.USER_DEFINED),
+                kind="rename",
+            )
             return
         address = to_address(program, ref)
+        function = program.getFunctionManager().getFunctionAt(address)
 
         def apply() -> None:
+            # The original reference and the function at its address can
+            # disappear independently while we wait for the transaction.
+            check_write_address(program, ref, address)
+            if function is not None:
+                check_write_address(program, function, address)
+                function.setName(name, SourceType.USER_DEFINED)
+                return
             table = program.getSymbolTable()
             symbol = table.getPrimarySymbol(address)
             if symbol is not None and not symbol.isDynamic():
@@ -414,32 +580,35 @@ class Database:
             else:
                 table.createLabel(address, name, SourceType.USER_DEFINED)
 
-        self._context.write(f"rename {address} to {name}", apply, kind="rename")
+        target = function.getName() if function is not None else address
+        self._context.write(f"rename {target} to {name}", apply, kind="rename")
 
     def set_comment(self, ref: Ref, text: str | None, kind: str = "eol") -> None:
         """Set (or with None clear) a comment at ``ref``; kind is eol, pre, post, plate or repeatable."""
         program = self._context.program
         address = to_address(program, ref)
         comment_type = _comment_type(kind)
-        self._context.write(
-            f"{kind} comment at {address}",
-            lambda: program.getListing().setComment(address, comment_type, text),
-            kind="comment",
-        )
+
+        def apply() -> None:
+            check_write_address(program, ref, address)
+            program.getListing().setComment(address, comment_type, text)
+
+        self._context.write(f"{kind} comment at {address}", apply, kind="comment")
 
     def patch_bytes(self, ref: Ref, data: bytes) -> None:
         """Overwrite memory at ``ref`` with ``data`` (the program database only, never the file on disk)."""
         program = self._context.program
         address = to_address(program, ref)
         payload = bytes(data)
-        self._context.write(
-            f"patch {len(payload)} bytes at {address}",
-            lambda: program.getMemory().setBytes(address, payload),
-            kind="patch",
-        )
+
+        def apply() -> None:
+            check_write_address(program, ref, address)
+            program.getMemory().setBytes(address, payload)
+
+        self._context.write(f"patch {len(payload)} bytes at {address}", apply, kind="patch")
 
     def write(self, description: str, fn: Callable[[], T]) -> T:
-        """Run ``fn()`` in one transaction, rolled back if it raises: group edits or make raw Ghidra API writes."""
+        """Run a synchronous, eager callback in one program's transaction. An exception rolls back its edits."""
         if not callable(fn):
             raise MechaError(
                 "BAD_ARGUMENT",
@@ -448,7 +617,17 @@ class Database:
             )
         if not isinstance(description, str) or not description.strip():
             raise MechaError("BAD_ARGUMENT", "db.write needs a short description as its first argument")
-        return self._context.write(description.strip(), fn, kind="write")
+
+        def apply() -> T:
+            try:
+                return _validate_write_result(fn(), self._context.check_cancelled)
+            except BaseException as exc:
+                # Drop the failed callback's locals before rollback. Implicit
+                # finalizers have no permission to start edits.
+                traceback.clear_frames(exc.__traceback__)
+                raise
+
+        return self._context.write(description.strip(), apply, kind="write")
 
     def undo(self, steps: int = 1) -> list[str]:
         """Undo the last ``steps`` changes made through this server; returns their names."""

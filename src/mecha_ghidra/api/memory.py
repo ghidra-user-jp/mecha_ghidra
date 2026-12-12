@@ -49,19 +49,17 @@ def parse_pattern(pattern: str | bytes) -> tuple[bytes, bytes | None]:
     return values, (None if all(mask) else mask)
 
 
-def find_bytes(context: Any, values: bytes, mask: bytes | None, limit: int, monitor: Any) -> list[int]:
+def find_bytes(context: Any, values: bytes, mask: bytes | None, limit: int, monitor: Any) -> list[int | str]:
     program = context.program
     memory = program.getMemory()
-    found: list[int] = []
+    found: list[int | str] = []
     start = program.getMinAddress()
     while start is not None and len(found) < limit:
         context.check_cancelled()
         hit = memory.findBytes(start, values, mask, True, monitor)
         if hit is None:
             break
-        offset = address_to_int(hit)
-        if isinstance(offset, int):
-            found.append(offset)
+        found.append(address_to_int(hit))
         try:
             start = hit.addNoWrap(1)
         except Exception:

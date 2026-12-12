@@ -185,14 +185,16 @@ class MonitoringInterrupter:
     strategy = "monitoring"
 
     def __init__(self) -> None:
-        self._codes: weakref.WeakSet[CodeType] = weakref.WeakSet()
+        # Recompiling a function can produce equal code objects. Monitoring events
+        # are local to each object, including earlier definitions still in use.
+        self._codes: weakref.WeakValueDictionary[int, CodeType] = weakref.WeakValueDictionary()
         self._thread_id: int | None = None
         self._lock = threading.Lock()
 
     def register(self, code: CodeType) -> None:
         with self._lock:
             for nested in nested_code_objects(code):
-                self._codes.add(nested)
+                self._codes[id(nested)] = nested
 
     def install(self) -> None:
         return None
@@ -204,7 +206,7 @@ class MonitoringInterrupter:
         with self._lock:
             self._thread_id = thread_id
             _Monitoring.requests[thread_id] = _Request(reason)
-            for code in list(self._codes):
+            for code in list(self._codes.values()):
                 sys.monitoring.set_local_events(_Monitoring.tool_id, code, _Monitoring.events)
 
     def disarm(self) -> None:
@@ -213,7 +215,7 @@ class MonitoringInterrupter:
                 return
             _Monitoring.requests.pop(self._thread_id, None)
             self._thread_id = None
-            for code in list(self._codes):
+            for code in list(self._codes.values()):
                 sys.monitoring.set_local_events(_Monitoring.tool_id, code, 0)
 
 

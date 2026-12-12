@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 import time
+from uuid import uuid4
 
 import anyio
 import pytest
@@ -13,6 +16,7 @@ from mcp.types import INVALID_PARAMS
 
 from mecha_ghidra.config import Settings
 from mecha_ghidra.errors import MechaError
+from mecha_ghidra.runtime.backend import OpenSpec
 from mecha_ghidra.runtime.startup import StartupGate
 from mecha_ghidra.server import app as app_module
 from mecha_ghidra.server.app import MechaServer
@@ -79,6 +83,7 @@ async def test_tools_list_is_small_and_complete(app, mode):
     assert (execute.read_only_hint, execute.destructive_hint, execute.open_world_hint) == (False, True, True)
     assert by_name["search"].annotations.read_only_hint is True
     assert by_name["list_programs"].annotations.read_only_hint is True
+    assert by_name["close_program"].annotations.idempotent_hint is False
     assert "class Database" in by_name["execute"].description
 
 
@@ -173,7 +178,9 @@ async def test_a_long_call_is_deferred_and_followed_up(mode):
             assert running.is_error is False
             assert payload["status"] == "running" and payload["program"] == "/sample.exe"
             assert payload["job_id"] in text(running)
-            busy = structured(await client.call_tool("execute", {"code": "2"}))
+            rejected = await client.call_tool("execute", {"code": "2"})
+            assert rejected.is_error
+            busy = structured(rejected)
             assert busy["status"] == "busy" and busy["busy_with"]["job_id"] == payload["job_id"]
             still = structured(await client.call_tool("job", {"job_id": payload["job_id"], "wait_seconds": 0.05}))
             assert still["status"] == "running"
@@ -186,6 +193,85 @@ async def test_a_long_call_is_deferred_and_followed_up(mode):
             assert structured(await client.call_tool("execute", {"code": "3"}))["result"] == 3
     finally:
         server.shutdown()
+
+
+async def test_job_followers_leave_worker_slots_free_for_other_calls(app, monkeypatch):
+    job = app.jobs.create("execute", "/other")
+    followers = 6
+    waiting = 0
+    started = anyio.Event()
+    wait = app._await_job
+
+    async def observe(context, current, timeout, *, follow=False):
+        nonlocal waiting
+        if current is job and follow:
+            waiting += 1
+            if waiting == followers:
+                started.set()
+        return await wait(context, current, timeout, follow=follow)
+
+    monkeypatch.setattr(app, "_await_job", observe)
+    async with Client(app.server) as client:
+        await opened(client)
+
+        async def follow():
+            reply = structured(await client.call_tool("job", {"job_id": job.id, "wait_seconds": 5}))
+            assert reply["result"] == "finished"
+
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        previous = limiter.total_tokens
+        limiter.total_tokens = 2
+        try:
+            async with anyio.create_task_group() as group:
+                for _ in range(followers):
+                    group.start_soon(follow)
+                try:
+                    with anyio.fail_after(2):
+                        await started.wait()
+                        await anyio.wait_all_tasks_blocked()
+                        assert limiter.borrowed_tokens == 0
+                        assert structured(await client.call_tool("execute", {"code": "42"}))["result"] == 42
+                        assert structured(await client.call_tool("list_programs", {}))["programs"]
+                finally:
+                    job.finish({"status": "ok", "result": "finished"})
+        finally:
+            limiter.total_tokens = previous
+
+
+async def test_job_followers_on_separate_loops_keep_independent_waits(app):
+    job = app.jobs.create("execute", "/sample.exe")
+    loop = asyncio.get_running_loop()
+    registered = threading.Event()
+
+    async def follow():
+        other = asyncio.get_running_loop()
+        if other is not loop:
+            other.call_soon(registered.set)  # Fires once the remote waiter has yielded.
+        with anyio.fail_after(3):
+            return await app._await_job(None, job, None, follow=True)
+
+    remote = asyncio.create_task(asyncio.to_thread(lambda: asyncio.run(follow())))
+    try:
+        assert await asyncio.to_thread(registered.wait, 1)
+        expired = await app._await_job(None, job, 0.01, follow=True)
+        assert expired["status"] == "running" and loop not in job.done._listeners
+        with anyio.move_on_after(0.01) as disconnected:
+            await follow()
+        assert disconnected.cancelled_caught and loop not in job.done._listeners
+        assert job.cancel_requested is None
+
+        # An interim reply releases the initial caller. Both followers need the final result.
+        loop.call_soon(job.stopping, {"still_running": True})
+        with anyio.fail_after(1):
+            interim = await app._await_job(None, job, None)
+        assert interim["still_running"] and not job.done.is_set()
+        loop.call_soon(job.finish, {"status": "ok"})
+        local = await follow()
+    finally:
+        job.finish({"status": "cancelled"})
+        other = await remote
+    assert local == other == {"status": "ok"}
+    assert not job.done._listeners and not job.reply_ready._listeners
 
 
 async def test_job_cancel_stops_the_work(mode):
@@ -345,10 +431,6 @@ async def test_gui_backend_refuses_import_options():
 
 
 async def test_cancelling_a_request_during_admission_never_runs_it(app, monkeypatch):
-    import threading
-    import time
-
-    from mecha_ghidra.runtime.backend import OpenSpec
     from mecha_ghidra.server.tools import ExecuteInput
 
     assert app.workspace.start_open(OpenSpec("/sample")).done.wait(5)
@@ -385,8 +467,6 @@ async def test_cancelling_a_request_during_admission_never_runs_it(app, monkeypa
 
 
 async def test_clients_have_independent_targets_namespaces_and_close(app, mode):
-    import threading
-
     async with Client(app.server, mode=mode) as a, Client(app.server, mode=mode) as b:
 
         async def execute(client, code, **options):
@@ -435,8 +515,6 @@ async def test_closing_a_program_another_client_holds_saves_it_and_keeps_it_open
 
 
 async def test_a_release_does_not_wait_for_the_other_clients_call_in_order_to_save(app, mode):
-    import threading
-
     async with Client(app.server, mode=mode) as a, Client(app.server, mode=mode) as b:
         await opened(a)
         await opened(b)
@@ -454,8 +532,105 @@ async def test_a_release_does_not_wait_for_the_other_clients_call_in_order_to_sa
         assert "not saved" in released["note"] and program.changed, "said, so the model can save explicitly"
 
 
+async def test_close_retry_with_an_operation_id_does_not_discard_the_next_program(app, mode):
+    async with Client(app.server, mode=mode) as client:
+        for path in ("/a", "/b"):
+            await opened(client, path)
+            edited = structured(await client.call_tool("execute", {"code": "db.write('edit', lambda: None)"}))
+            assert edited["unsaved"]
+        args = {"save": False, "operation_id": uuid4().hex}
+        for _ in range(2):
+            result = structured(await client.call_tool("close_program", args))
+            assert result["closed"] == "/b" and result["current"] == "/a"
+        assert app.backend.files["/a"].changed and not app.backend.files["/a"].closed
+
+
+@pytest.mark.parametrize("shared", [False, True])
+async def test_cancel_queued_close_keeps_the_lease_and_edits(shared):
+    server = make_app(reply_deadline=0.15)
+    try:
+        async with Client(server.server) as a, Client(server.server) as b:
+            await opened(a)
+            if shared:
+                await opened(b)
+            program = server.backend.files["/sample.exe"]
+            saves = program.saved
+            program.resume = threading.Event()
+            try:
+                worker = b if shared else a
+                code = "db.write('edit', lambda: None)\nprogram.resume.wait(8)"
+                assert structured(await worker.call_tool("execute", {"code": code}))["status"] == "running"
+                closing = structured(await a.call_tool("close_program", {"save": shared}))
+                assert closing["status"] == "running"
+                job_id = closing["job_id"]
+                cancel = {"action": "cancel", "job_id": job_id, "wait_seconds": 0}
+                result = structured(await a.call_tool("job", cancel))
+            finally:
+                program.resume.set()
+            with anyio.fail_after(5):
+                while result["status"] == "running":
+                    result = structured(await a.call_tool("job", {"job_id": job_id}))
+            assert result["status"] == "cancelled", result
+            assert program.changed and program.saved == saves and not program.closed
+            assert structured(await a.call_tool("execute", {"code": "program.changed"}))["result"]
+    finally:
+        server.shutdown()
+
+
+async def test_first_execute_against_a_preopened_program_does_not_wait_for_an_import():
+    entered, resume = threading.Event(), threading.Event()
+
+    class SlowOpen(FakeBackend):
+        def open_program(self, spec, monitor, phase):
+            if spec.path == "/slow":
+                entered.set()
+                resume.wait(8)
+            return super().open_program(spec, monitor, phase)
+
+    server = make_app(SlowOpen(), reply_deadline=0.2)
+    try:
+        assert server.workspace.start_open(OpenSpec("/quick")).done.wait(5)
+        async with Client(server.server) as client:
+            slow = server.workspace.start_open(OpenSpec("/slow"))
+            assert await anyio.to_thread.run_sync(entered.wait, 3)
+            with anyio.fail_after(1):
+                result = structured(await client.call_tool("execute", {"program": "/quick", "code": "1 + 1"}))
+            assert result["result"] == 2
+            resume.set()
+            assert await anyio.to_thread.run_sync(slow.done.wait, 3)
+            assert structured(await client.call_tool("execute", {"code": "1"}))["program"] == "/quick"
+    finally:
+        resume.set()
+        server.shutdown()
+
+
+async def test_slow_validation_returns_busy_without_dispatching_later(monkeypatch):
+    server = make_app(reply_deadline=0.15)
+    resume, validated = threading.Event(), threading.Event()
+
+    def slow_validation(handle):
+        resume.wait(8)
+        validated.set()
+        return True
+
+    try:
+        async with Client(server.server) as client:
+            await opened(client)
+            monkeypatch.setattr(server.backend, "is_open", slow_validation)
+            with anyio.fail_after(1):
+                result = structured(await client.call_tool("execute", {"code": "program.changed = True"}))
+            assert result["status"] == "busy", result
+            resume.set()
+            assert await anyio.to_thread.run_sync(validated.wait, 3)
+            assert not structured(await client.call_tool("execute", {"code": "program.changed"}))["result"]
+    finally:
+        resume.set()
+        server.shutdown()
+
+
 async def test_close_program_answers_within_the_reply_deadline_while_an_open_holds_the_workspace(mode):
     """An import, or a GUI open that waits for the user at a dialog, must not hold a close without an answer."""
+    analyze = threading.Event()
 
     class SlowOpen(FakeBackend):
         def open_program(self, spec, monitor, phase):
@@ -463,20 +638,34 @@ async def test_close_program_answers_within_the_reply_deadline_while_an_open_hol
                 time.sleep(1.5)
             return super().open_program(spec, monitor, phase)
 
+        def analyze(self, handle, monitor, **kwargs):
+            if handle.key == "/slow.exe":
+                assert analyze.wait(8)
+            return super().analyze(handle, monitor, **kwargs)
+
     server = make_app(SlowOpen(), reply_deadline=0.3)
     try:
         async with Client(server.server, mode=mode) as client:
             await opened(client, "/bin/quick.exe")
-            assert structured(await client.call_tool("open_program", {"path": "/bin/slow.exe"}))["status"] == "running"
+            opening = structured(await client.call_tool("open_program", {"path": "/bin/slow.exe"}))
+            assert opening["status"] == "running"
             started = time.monotonic()
-            closing = structured(await client.call_tool("close_program", {"program": "/quick.exe"}))
+            closing = structured(await client.call_tool("close_program", {}))
             assert time.monotonic() - started < 1.0 and closing["status"] == "running", closing
             assert closing["kind"] == "close_program" and closing["job_id"] == closing["operation_id"]
             deadline = time.monotonic() + 10
             while closing["status"] == "running" and time.monotonic() < deadline:
                 closing = structured(await client.call_tool("job", {"job_id": closing["job_id"], "wait_seconds": 1}))
             assert closing["status"] == "ok" and closing["closed"] == "/quick.exe", closing
+            assert closing["current"] is None  # the only remaining program is still analyzing
+            analyze.set()
+            done = structured(await client.call_tool("job", {"job_id": opening["job_id"], "wait_seconds": 1}))
+            while done["status"] == "running" and time.monotonic() < deadline:
+                done = structured(await client.call_tool("job", {"job_id": opening["job_id"], "wait_seconds": 1}))
+            assert done["status"] == "ok" and done["current"]
+            assert structured(await client.call_tool("list_programs", {}))["current"] == "/slow.exe"
     finally:
+        analyze.set()
         server.shutdown()
 
 
@@ -509,7 +698,6 @@ async def test_job_reports_worker_exit_and_commits_after_initial_timeout(monkeyp
 async def test_operation_receipts_survive_restart_and_block_reexecution(tmp_path):
     import subprocess
     import sys
-    from uuid import uuid4
 
     app = make_app(project_location=tmp_path)
     operation = uuid4().hex

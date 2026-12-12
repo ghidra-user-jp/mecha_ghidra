@@ -9,20 +9,83 @@ without a second queue.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
 import secrets
-import sqlite3
 import threading
 import time
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from mecha_ghidra.errors import MechaError
+from mecha_ghidra.errors import ExecutionInterrupted, MechaError
 from mecha_ghidra.runtime.operations import OperationLog
 
 FINISHED_RETENTION_SECONDS = 3600.0
 MAX_FINISHED_JOBS = 200
+
+
+def _fingerprint(arguments: dict[str, Any]) -> str:
+    request = arguments.copy()
+    request.pop("operation_id", None)
+    # A retry without cookies gets a fresh owner. Only a caller-supplied lease is part of the request.
+    if request.get("lease_id") is None:
+        request.pop("lease_id", None)
+    return hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
+
+
+@dataclass(eq=False)
+class ClientLease:
+    """One connection generation. Only the external ID crosses the wire."""
+
+    id: str
+    retired: bool = False
+
+
+@dataclass
+class _LoopWaiters:
+    ready: asyncio.Event = field(default_factory=asyncio.Event)
+    count: int = 0
+
+
+class _JobEvent(threading.Event):
+    """A one-shot worker signal shared by synchronous and asynchronous callers."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._listeners: dict[asyncio.AbstractEventLoop, _LoopWaiters] = defaultdict(_LoopWaiters)
+        self._listeners_lock = threading.Lock()
+
+    async def wait_async(self) -> None:
+        loop = asyncio.get_running_loop()
+        with self._listeners_lock:
+            if self.is_set():
+                return
+            listeners = self._listeners[loop]
+            listeners.count += 1
+        try:
+            await listeners.ready.wait()
+        finally:
+            with self._listeners_lock:
+                listeners.count -= 1
+                if not listeners.count:
+                    self._listeners.pop(loop, None)
+
+    def set(self) -> None:
+        # Register and publish under the same lock so a worker finishing between
+        # a caller's readiness check and its first await cannot miss that caller.
+        with self._listeners_lock:
+            super().set()
+            targets = tuple(self._listeners.items())
+            self._listeners.clear()
+        for loop, listeners in targets:
+            try:
+                loop.call_soon_threadsafe(listeners.ready.set)
+            except RuntimeError:
+                # One connection's loop closed. Other loops still need waking.
+                continue
 
 
 class Job:
@@ -33,13 +96,17 @@ class Job:
         description: str = "",
         *,
         operation_id: str | None = None,
+        fingerprint: str | None = None,
         journal: OperationLog | None = None,
-        owner: str | None = None,
+        owner: str | ClientLease | None = None,
+        lease_note: str | None = None,
     ):
         # Unguessable: over HTTP the id is the only thing that protects a job from other clients.
         self.id = operation_id or secrets.token_urlsafe(18)
+        self.fingerprint = fingerprint
         self.journal = journal
         self.owner = owner
+        self.lease_note = lease_note
         self.kind = kind
         self.program = program
         self.description = description
@@ -48,40 +115,56 @@ class Job:
         self.phase: str | None = None
         self.created = time.monotonic()
         self.finished: float | None = None
-        self.done = threading.Event()
-        self.reply_ready = threading.Event()
+        self.done = _JobEvent()
+        self.reply_ready = _JobEvent()
         self.dispatched = threading.Event()
         self.interim: dict[str, Any] | None = None
         self._cancel: Callable[[str], None] | None = None
         self._cancel_requested: str | None = None
+        self._effects: Counter[tuple[str, str]] = Counter()
+        self._incomplete_history = False
+        self._finish_started = False
         self._lock = threading.Lock()
 
     def on_cancel(self, callback: Callable[[str], None]) -> None:
         """Register how to stop the work; fires at once if a cancel already arrived."""
         with self._lock:
+            if self._finish_started:
+                return
             self._cancel = callback
             pending = self._cancel_requested
         if pending is not None:
             callback(pending)
 
-    def cancel(self, reason: str = "cancelled") -> bool:
-        """Ask the work to stop.  Returns False when it had already finished."""
+    def cancel(self, reason: str = "cancelled", *, background: bool = False) -> bool:
+        """Record cancellation immediately. MCP dispatches slow monitor listeners off the event loop."""
         with self._lock:
-            if self.done.is_set():
+            if self._finish_started:
                 return False
+            if self._cancel_requested is not None:
+                return True
             self._cancel_requested = reason
             callback = self._cancel
         if callback is not None:
-            callback(reason)
+            if background:
+                threading.Thread(target=callback, args=(reason,), name="mecha-cancel", daemon=True).start()
+            else:
+                callback(reason)
         return True
 
     @property
     def cancel_requested(self) -> str | None:
         return self._cancel_requested
 
+    def check_commit_allowed(self) -> None:
+        """Order the start of an irreversible step against cancel()."""
+        with self._lock:
+            if self._cancel_requested:
+                raise ExecutionInterrupted(self._cancel_requested)
+
     def stopping(self, result: dict[str, Any]) -> None:
         with self._lock:
-            if not self.done.is_set():
+            if not self._finish_started:
                 self.interim = dict(result, status="running", job_id=self.id)
                 self.phase = "stopping"
                 self.reply_ready.set()
@@ -93,29 +176,60 @@ class Job:
 
     def effect(self, target: str, kind: str, description: str = "") -> None:
         if self.journal:
-            self.journal.effect(self.id, target, kind, description)
+            # An edit or save has already committed. A journal failure must never
+            # make the caller believe that replaying the edit would be safe.
+            self._effects[target, kind] += 1
+            try:
+                self.journal.effect(self.id, target, kind, description)
+            except Exception:
+                if not self._incomplete_history:
+                    logging.getLogger(__name__).exception("Operation history is incomplete")
+                self._incomplete_history = True
 
     def finish(self, result: dict[str, Any]) -> bool:
         """Publish the worker's final outcome once."""
         with self._lock:
-            if self.done.is_set():
+            if self._finish_started:
                 return False
+            self._finish_started = True
+            self._cancel = None  # retained job results must not keep the program session alive
+
+        # The outcome is now fixed, but waiters must not see it until the journal write
+        # has settled. A concurrent cancel can still return immediately during this I/O.
+        try:
             if self.journal:
                 result.update(operation_id=self.id, job_id=self.id)
-                if self.kind == "open_program":
-                    result["lease_id"] = self.owner
-                try:
-                    self.journal.finish(self.id, result)
-                except (sqlite3.Error, OSError):
-                    logging.getLogger(__name__).exception("Could not persist operation outcome")
-                    result["journal_error"] = "Final outcome could not be persisted."
+                if self._incomplete_history:
+                    result["journal_error"] = (
+                        "Some committed changes could not be logged. Check effects before retrying."
+                    )
+                    result["effects"] = [
+                        {"program": target, "kind": kind, "count": count}
+                        for (target, kind), count in self._effects.items()
+                    ]
+                self.journal.finish(self.id, result)
+        except BaseException as exc:
+            result["journal_error"] = "Final outcome could not be persisted."
+            if not isinstance(exc, Exception):
+                raise
+            logging.getLogger(__name__).exception("Could not persist operation outcome")
+        finally:
             self.result = result
             status = result.get("status")
             self.status = {"ok": "completed", "cancelled": "cancelled"}.get(status, "failed")
             self.finished = time.monotonic()
             self.done.set()
             self.reply_ready.set()
-            return True
+        return True
+
+    def reply(self, result: dict[str, Any]) -> dict[str, Any]:
+        """Use the original request's lease on every live response. It never goes in the journal."""
+        response = dict(result, operation_id=self.id)
+        if self.owner and (self.kind == "open_program" or self.lease_note):
+            response["lease_id"] = self.owner.id if isinstance(self.owner, ClientLease) else self.owner
+            if self.lease_note:
+                response["lease_note"] = self.lease_note
+        return response
 
     def elapsed_ms(self) -> int:
         end = self.finished if self.finished is not None else time.monotonic()
@@ -140,6 +254,8 @@ class JobRegistry:
         self.journal = journal
         self._jobs: dict[str, Job] = {}
         self._lock = threading.Lock()
+        # Serialize reservation and publication without blocking live lookups or cancellation on SQLite.
+        self._admission = threading.Lock()
 
     def create(self, kind: str, program: str | None, description: str = "") -> Job:
         job = Job(kind, program, description)
@@ -159,23 +275,64 @@ class JobRegistry:
             )
         return job
 
-    def accept(self, kind: str, arguments: dict[str, Any], owner: str) -> tuple[Job | None, dict[str, Any] | None]:
+    def replay(self, kind: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+        """Answer a known retry or conflict without waiting on the SQLite writer."""
+        operation_id = arguments.get("operation_id")
+        if not operation_id:
+            return None
+        with self._lock:
+            existing = self._jobs.get(operation_id)
+        if existing is None:
+            return None
+        if existing.kind != kind or existing.fingerprint != _fingerprint(arguments):
+            raise MechaError("OPERATION_ID_CONFLICT", "This operation ID belongs to a different request.")
+        previous = existing.result or existing.interim or {"status": "running", "job_id": existing.id}
+        return existing.reply(previous)
+
+    def cancel_registration(self, kind: str, arguments: dict[str, Any]) -> None:
+        """Run on the journal worker after the original registration attempt."""
+        assert self.journal is not None
+        key = arguments["operation_id"]
+        with self._lock:
+            if key in self._jobs:
+                return  # The published job handles its own cancellation and outcome.
+        target = arguments.get("program") or arguments.get("path")
+        self.journal.cancel_registration(key, kind, _fingerprint(arguments), target)
+
+    def accept(
+        self,
+        kind: str,
+        arguments: dict[str, Any],
+        owner: str | ClientLease,
+        *,
+        lease_note: str | None = None,
+        on_reserved: Callable[[Job], None] | None = None,
+    ) -> tuple[Job | None, dict[str, Any] | None]:
         """Atomically reserve an ID before dispatch, including requests racing a retry."""
         assert self.journal is not None
-        operation_id = arguments.pop("operation_id", None)
-        arguments.pop("lease_id", None)
         target = arguments.get("program") or arguments.get("path")
-        fingerprint = hashlib.sha256(json.dumps(arguments, sort_keys=True).encode()).hexdigest()
-        job = Job(kind, target, operation_id=operation_id, journal=self.journal, owner=owner)
-        with self._lock:
+        with self._admission:
+            # A concurrent first request may have been accepted while this one waited in the queue.
+            if (previous := self.replay(kind, arguments)) is not None:
+                return None, previous
+            fingerprint = _fingerprint(arguments)
+            job = Job(
+                kind,
+                target,
+                operation_id=arguments.get("operation_id"),
+                fingerprint=fingerprint,
+                journal=self.journal,
+                owner=owner,
+                lease_note=lease_note,
+            )
             if not self.journal.reserve(job.id, kind, fingerprint, target):
-                existing = self._jobs.get(job.id)
-                if existing is not None:
-                    return None, existing.result or {"status": "running", "job_id": job.id, "operation_id": job.id}
                 return None, self.journal.receipt(job.id)
-            self._prune()
-            self._jobs[job.id] = job
-        return job, None
+            if on_reserved is not None:
+                on_reserved(job)
+            with self._lock:
+                self._prune()
+                self._jobs[job.id] = job
+            return job, None
 
     def running(self) -> list[Job]:
         with self._lock:

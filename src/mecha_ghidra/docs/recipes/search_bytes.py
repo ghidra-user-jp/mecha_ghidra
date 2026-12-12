@@ -4,4 +4,4 @@ Keywords: find bytes, signature search, magic constant, opcode pattern, wildcard
 
 pattern = "55 8b ec"  # ?? matches any byte, e.g. "e8 ?? ?? ?? ?? 85 c0"
 hits = db.search_bytes(pattern, limit=50)
-[(hex(address), getattr(db.functions.containing(address), "name", None)) for address in hits]
+[(db.address(address), getattr(db.functions.containing(address), "name", None)) for address in hits]

@@ -9,11 +9,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from mecha_ghidra.api.models import Xref
-from mecha_ghidra.api.refs import address_to_int, is_java, to_address, to_function
-from mecha_ghidra.errors import MechaError
+from mecha_ghidra.api.models import String, Xref
+from mecha_ghidra.api.refs import address_to_int, checked_raw, to_address
 
-MAX_SEEDS = 256
+MAX_INDIRECT_SEEDS = 256
 
 
 def _function_name_at(program: Any, address: Any) -> str | None:
@@ -21,7 +20,7 @@ def _function_name_at(program: Any, address: Any) -> str | None:
     return None if function is None else str(function.getName())
 
 
-def _xref(program: Any, reference: Any) -> Xref:
+def _xref(program: Any, reference: Any, *, target: str | None = None) -> Xref:
     source = reference.getFromAddress()
     kind = reference.getReferenceType()
     return Xref(
@@ -29,60 +28,67 @@ def _xref(program: Any, reference: Any) -> Xref:
         to_address=address_to_int(reference.getToAddress()),
         type=str(kind),
         function=_function_name_at(program, source),
+        target=target,
         is_call=bool(kind.isCall()),
         raw=reference,
+        _program=program,
+        _image_base=program.getImageBase(),
     )
 
 
-def _resolve_target(program: Any, ref: Any) -> tuple[Any | None, Any, Any | None]:
-    """``(function, address, range)`` for ``ref``: a function when it names one, else a data range."""
-    function = None
-    raw = getattr(ref, "raw", ref)
-    if is_java(raw, "ghidra.program.model.listing.Function"):
-        return raw, raw.getEntryPoint(), None
-    if isinstance(ref, str) and ref.strip()[:2].lower() != "0x":
-        try:
-            function = to_function(program, ref, containing=False)
-        except MechaError:
-            function = None
-        if function is not None:
-            return function, function.getEntryPoint(), None
-    address = to_address(program, ref)
+def _resolve_target(program: Any, ref: Any) -> tuple[Any | None, Any, tuple[Any, Any] | None]:
+    """Resolve a function entry or an address with the bounds of its enclosing data item."""
+    # Use the validated component for both address and bounds. A listing
+    # lookup for a string inside a structure would include all its siblings.
+    data = checked_raw(program, ref) if isinstance(ref, String) and ref.raw is not None else None
+    address = data.getAddress() if data is not None else to_address(program, ref)
     function = program.getFunctionManager().getFunctionAt(address)
     if function is not None:
         return function, address, None
-    data = program.getListing().getDefinedDataContaining(address)
+    if data is None:
+        data = program.getListing().getDefinedDataContaining(address)
     if data is not None and int(data.getLength()) > 1:
-        from ghidra.program.model.address import AddressSet
-
-        return None, address, AddressSet(data.getMinAddress(), data.getMaxAddress())
+        return None, address, (data.getMinAddress(), data.getMaxAddress())
     return None, address, None
 
 
-def references_to(db: Any, ref: Any) -> list[Xref]:
+def references_to(db: Any, ref: Any, *, seen: set[tuple[Any, Any]] | None = None) -> list[Xref]:
     """Every reference to ``ref``; for a function, through its thunks and import pointer."""
     context = db._context
+    context.check_cancelled()
     program = context.program
+    function, address, bounds = _resolve_target(program, ref)
+    if seen is not None:
+        key = bounds or (address, address)
+        if key in seen:
+            return []
+        seen.add(key)
+
     manager = program.getReferenceManager()
+    if function is None:
+        # Keep references to distinct elements or operands even at the same source.
+        destinations = (address,)
+        if bounds is not None:
+            from ghidra.program.model.address import AddressSet
+
+            destinations = manager.getReferenceDestinationIterator(AddressSet(*bounds), True)
+        direct: list[Xref] = []
+        for destination in destinations:
+            context.check_cancelled()
+            for reference in manager.getReferencesTo(destination):
+                if reference.getFromAddress().isMemoryAddress():
+                    direct.append(_xref(program, reference))
+        return sorted(direct, key=lambda xref: str(xref.raw.getFromAddress()))
+
     listing = program.getListing()
     functions = program.getFunctionManager()
-    function, address, address_range = _resolve_target(program, ref)
-
-    seeds: list[Any] = []
-    if address_range is not None:
-        iterator = manager.getReferenceDestinationIterator(address_range, True)
-        while iterator.hasNext() and len(seeds) < MAX_SEEDS:
-            seeds.append(iterator.next())
-    else:
-        seeds.append(address)
+    seeds = [address]
     thunk_entries: set[str] = set()
-    if function is not None:
-        thunks = function.getFunctionThunkAddresses(True)
-        for thunk in thunks or ():
-            seeds.append(thunk)
-            thunk_entries.add(str(thunk))
+    for thunk in function.getFunctionThunkAddresses(True) or ():
+        seeds.append(thunk)
+        thunk_entries.add(str(thunk))
 
-    found: dict[tuple[str, str], Xref] = {}
+    found: dict[str, Xref] = {}
     visited: set[str] = set()
     while seeds:
         context.check_cancelled()
@@ -94,20 +100,23 @@ def references_to(db: Any, ref: Any) -> list[Xref]:
             source = reference.getFromAddress()
             if not source.isMemoryAddress():
                 continue
-            if function is not None:
-                enclosing = functions.getFunctionContaining(source)
-                if enclosing is not None and str(enclosing.getEntryPoint()) in thunk_entries:
-                    continue  # the thunk's own jump to its target
-                pointer_slot = listing.getInstructionContaining(source) is None
-                if pointer_slot and (function.isExternal() or str(seed) in thunk_entries) and len(visited) < MAX_SEEDS:
-                    seeds.append(source)  # import pointer: report who uses the pointer instead
-                    continue
+            enclosing = functions.getFunctionContaining(source)
+            if enclosing is not None and str(enclosing.getEntryPoint()) in thunk_entries:
+                continue  # the thunk's own jump to its target
+            pointer_slot = listing.getInstructionContaining(source) is None
+            if (
+                pointer_slot
+                and (function.isExternal() or str(seed) in thunk_entries)
+                and len(visited) < MAX_INDIRECT_SEEDS
+            ):
+                seeds.append(source)  # import pointer: report who uses the pointer instead
+                continue
             xref = _xref(program, reference)
             # For a function, one entry per site: the call wins over the read of its import pointer.
-            key = (str(source), "" if function is not None else xref.type)
-            known = found.get(key)
+            site = str(source)
+            known = found.get(site)
             if known is None or (xref.is_call and not known.is_call):
-                found[key] = xref
+                found[site] = xref
     return sorted(found.values(), key=lambda xref: str(xref.raw.getFromAddress()))
 
 
@@ -133,8 +142,10 @@ def references_from(db: Any, ref: Any) -> list[Xref]:
                     continue  # jumps inside the function are control flow, not cross references
                 results.append(_named_target(program, reference))
         return results
-    unit = program.getListing().getCodeUnitContaining(address)
-    start = address if unit is None else unit.getMinAddress()
+    # An instruction owns references for its entire encoding. Data elements
+    # inside one array or structure can each have their own reference source.
+    instruction = program.getListing().getInstructionContaining(address)
+    start = address if instruction is None else instruction.getMinAddress()
     for reference in manager.getReferencesFrom(start):
         results.append(_named_target(program, reference))
     return results
@@ -142,22 +153,11 @@ def references_from(db: Any, ref: Any) -> list[Xref]:
 
 def _named_target(program: Any, reference: Any) -> Xref:
     """An Xref that also names its target: the symbol a reference from here points at."""
-    target = reference.getToAddress()
-    name = None
-    symbol = program.getSymbolTable().getPrimarySymbol(target)
-    if symbol is not None:
-        name = str(symbol.getName(True))
-    kind = reference.getReferenceType()
-    source = reference.getFromAddress()
-    return Xref(
-        from_address=address_to_int(source),
-        to_address=address_to_int(target),
-        type=str(kind),
-        function=_function_name_at(program, source),
-        target=name,
-        is_call=bool(kind.isCall()),
-        raw=reference,
-    )
+    table = program.getSymbolTable()
+    symbol = table.getSymbol(reference)
+    if symbol is None:
+        symbol = table.getPrimarySymbol(reference.getToAddress())
+    return _xref(program, reference, target=None if symbol is None else str(symbol.getName(True)))
 
 
 __all__ = ["references_from", "references_to"]

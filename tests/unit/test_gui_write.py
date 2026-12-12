@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -51,6 +52,77 @@ def test_a_write_that_changes_nothing_is_committed_but_not_a_change(boundary, pr
     _result, outcome = boundary.transact(program, "Mecha: nothing", lambda: None)
     assert (outcome.committed, outcome.changed) == (True, False)
     assert program.undo_names == []
+
+
+def test_a_joined_commit_waits_for_the_database_checkpoint(boundary, program, monkeypatch):
+    """The last endTransaction marks COMMITTED before flushing under the same monitor."""
+    flushing, finish = threading.Event(), threading.Event()
+    end = program.endTransaction
+
+    def join():
+        program.touch()
+        return program.startTransaction("Auto Analysis")
+
+    def checkpoint():
+        with program._lock:
+            tx = program.current
+            tx.status = "COMMITTED"
+            flushing.set()
+            assert finish.wait(3)
+            tx.committed_db = True
+            program.current = None
+            program.undo_names.append(tx.description)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+
+        def end_on_swing(entry, commit):
+            assert not end(entry, commit)
+            pool.submit(checkpoint)
+            assert flushing.wait(2)
+
+        monkeypatch.setattr(program, "endTransaction", end_on_swing)
+        result = pool.submit(boundary.transact, program, "Mecha: joined", join)
+        try:
+            assert flushing.wait(2)
+            with pytest.raises(TimeoutError):
+                result.result(0.1)
+        finally:
+            finish.set()
+        _, outcome = result.result(2)
+    assert outcome.committed and outcome.changed and program.undo_names == ["Mecha: joined"]
+
+
+@pytest.mark.parametrize("other_name", ["Background Command", "Mecha: same name"])
+def test_a_joined_write_detaches_without_running_or_aborting_the_other_entry(
+    boundary, program, monkeypatch, other_name
+):
+    start = program.startTransaction
+    other = []
+
+    def competing_start(description):
+        other.append(start(other_name))
+        program.touch()
+        return start(description)
+
+    monkeypatch.setattr(program, "startTransaction", competing_start)
+    called = []
+    with pytest.raises(MechaError, match="PROGRAM_BUSY"):
+        boundary.transact(program, "Mecha: same name", lambda: called.append(True))
+    assert not called and program.current.getOpenSubTransactions() == [other_name]
+    assert program.endTransaction(other[0], True)
+    assert program.undo_names == [other_name]
+
+
+def test_an_unverifiable_start_does_not_leave_an_entry_open(boundary, program, monkeypatch):
+    def unreadable_info():
+        if program.current is not None:
+            raise ValueError("cannot read transaction")
+        return None
+
+    monkeypatch.setattr(program, "getCurrentTransactionInfo", unreadable_info)
+    with pytest.raises(ValueError, match="cannot read transaction"):
+        boundary.transact(program, "Mecha: unknown", program.touch)
+    assert program.current is None and not program.undo_names
 
 
 def test_a_write_waits_until_the_users_transaction_has_ended(boundary, program):
@@ -228,6 +300,33 @@ def test_undo_waits_for_idle_first(edt, program):
     assert raised.value.code == "PROGRAM_BUSY"
     assert program.undo_names == ["Mecha: step"]
     program.endTransaction(entry, True)
+
+
+def test_the_undo_name_and_the_undo_share_the_transaction_guard(boundary, program, monkeypatch):
+    boundary.transact(program, "Mecha: my step", program.touch)
+    get_name = program.getUndoName
+    entered = threading.Event()
+    committed = threading.Event()
+
+    def competing_edit():
+        entered.set()
+        entry = human_edit(program)
+        program.endTransaction(entry, True)
+        committed.set()
+
+    worker = threading.Thread(target=competing_edit)
+
+    def read_name():
+        name = get_name()
+        worker.start()
+        assert entered.wait(2)
+        assert not committed.wait(0.1)
+        return name
+
+    monkeypatch.setattr(program, "getUndoName", read_name)
+    assert boundary.undo(program, 1) == ["my step"]
+    worker.join(2)
+    assert committed.is_set() and program.undo_names == ["Rename Function"]
 
 
 def _model_code(source: str) -> dict:

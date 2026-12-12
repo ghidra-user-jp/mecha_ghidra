@@ -56,10 +56,9 @@ def test_result_that_violates_the_schema_becomes_an_internal_error():
     assert broken.structured_content["error"]["type"] == "INTERNAL_ERROR"
     fine = to_call_result("execute", {"status": "ok", "result": 1}, validator)
     assert fine.is_error is False and fine.structured_content == {"status": "ok", "result": 1}
-    for status in ("timeout", "cancelled"):
+    for status in ("timeout", "cancelled", "busy"):
         assert to_call_result("execute", {"status": status}, validator).is_error is True
-    for status in ("running", "busy"):
-        assert to_call_result("execute", {"status": status}, validator).is_error is False
+    assert to_call_result("execute", {"status": "running"}, validator).is_error is False
 
 
 def test_error_envelope():

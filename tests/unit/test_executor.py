@@ -8,6 +8,7 @@ import time
 import pytest
 
 from mecha_ghidra.errors import MechaError
+from mecha_ghidra.runtime import serialize
 from mecha_ghidra.runtime.interrupt import make_interrupter
 
 
@@ -170,6 +171,218 @@ def test_generators_are_drained_and_kept(run):
     assert run("_")["result"] == [0, 1, 4, 9]
 
 
+@pytest.mark.parametrize("expression", ["batch()", "{'rows': [batch()]}"])
+def test_iteration_failure_is_an_execution_error(run, expression):
+    result = run(
+        "def batch():\n"
+        "    db.write('first', lambda: None)\n"
+        "    yield 1\n"
+        "    raise ValueError('late failure')\n" + expression
+    )
+    assert result["status"] == "error", result
+    assert result["error"]["type"] == "ValueError" and "late failure" in result["error"]["traceback"]
+    assert result["modified"] and result["unsaved"] and result["changes"][0]["count"] == 1
+
+
+@pytest.mark.parametrize("source", ["values()", "map(int, delegated())"])
+def test_generator_cleanup_is_captured_before_edit_state_is_read(run, monkeypatch, source):
+    monkeypatch.setattr(serialize, "MAX_ITERATED_ITEMS", 2)
+    result = run(f"""
+        def values():
+            try:
+                yield from range(10)
+            finally:
+                print('closed')
+                db.write('cleanup', lambda: None)
+        def delegated():
+            yield from values()
+        {{'rows': {source}}}
+    """)
+    assert result["status"] == "ok" and result["result"] == {"rows": [0, 1]}
+    assert result["stdout"] == "closed\n"
+    assert result["modified"] and result["unsaved"] and result["changes"][0]["example"] == "cleanup"
+    assert run("program.changed")["result"]
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "values()",
+        "result = map(str, values())",
+        "{'rows': enumerate(zip(filter(lambda _: True, values()), range(10)))}",
+        "result = map(str, values()); next(result)",
+    ],
+)
+def test_cleanup_failure_at_iteration_limit_is_not_suppressed(run, monkeypatch, expression):
+    monkeypatch.setattr(serialize, "MAX_ITERATED_ITEMS", 2)
+    assert run("42")["result"] == 42
+    result = run(f"""
+        def values():
+            try:
+                yield from range(10)
+            finally:
+                raise ValueError('failed to close')
+        {expression}
+    """)
+    assert result["status"] == "error" and result["error"]["message"] == "failed to close"
+    assert run("_")["result"] == 42
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "result = map(str, rows())\nnext(result)\nfail()",
+        "map(lambda n: fail(), rows())",
+    ],
+)
+def test_result_cleanup_cannot_replace_the_original_failure(run, body):
+    from mecha_ghidra.server.envelope import render_execution
+
+    result = run(
+        "from mecha_ghidra.errors import MechaError\n"
+        "def rows():\n"
+        "    try: yield 1\n"
+        "    finally: raise RuntimeError('failed to close')\n"
+        "def fail():\n"
+        "    raise MechaError('SAVE_REFUSED', 'actual failure', hint='keep this hint')\n" + body
+    )
+    error = result["error"]
+    assert result["status"] == "error" and error["type"] == "SAVE_REFUSED"
+    assert error["message"] == "actual failure" and "raise MechaError" in error["traceback"]
+    assert "keep this hint" in error["hints"]
+    rendered = render_execution(result)
+    assert "SAVE_REFUSED" in rendered and "RuntimeError: failed to close" in rendered
+
+
+def test_formatting_a_secondary_cleanup_error_cannot_edit_the_program(run):
+    result = run("""
+        class Broken(RuntimeError):
+            def __str__(self):
+                db.write("unexpected", lambda: None)
+                return "unexpected edit"
+        def rows():
+            try: yield 1
+            finally: raise Broken()
+        result = rows()
+        next(result)
+        raise ValueError('original')
+    """)
+    assert result["error"]["message"] == "original" and not result["modified"]
+    assert "could not format exception" in result["error"]["hints"][-1]
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_nested_handler_in_generator_cleanup_preserves_only_the_current_close(run, monkeypatch, managed):
+    monkeypatch.setattr(serialize, "MAX_ITERATED_ITEMS", 2)
+    first = run("""
+        from mecha_ghidra.errors import MechaError
+        errors = []
+        def rows():
+            try:
+                yield from range(10)
+            finally:
+                try:
+                    tag = {}["last"]
+                except KeyError:
+                    try:
+                        raise RuntimeError("missing tag") from None
+                    except RuntimeError:
+                        try:
+                            db.write("cleanup", lambda: None)
+                        except MechaError as exc:
+                            errors.append(exc.code)
+        cursor = rows()
+        next(cursor)
+    """)
+    assert first["status"] == "ok"
+    result = run("cursor" if managed else "cursor = None\n42")
+    assert result["status"] == "ok" and result["modified"] is managed
+    assert run("errors")["result"] == ([] if managed else ["WRITE_SECTION"])
+
+
+def test_iterator_cleanup_does_not_call_custom_reduction_hooks(run, monkeypatch):
+    monkeypatch.setattr(serialize, "MAX_ITERATED_ITEMS", 2)
+    result = run("""
+        class Rows(map):
+            def __reduce__(self):
+                raise AssertionError('unexpected reduction')
+        list_source = Rows(str, range(10))
+        map(int, list_source)
+    """)
+    assert result["result"] == [0, 1]
+
+
+def test_error_formatting_cannot_start_an_edit(run):
+    result = run("""
+        from mecha_ghidra.errors import MechaError
+        class Problem(Exception):
+            def __str__(self):
+                try:
+                    db.write("format", lambda: None)
+                except MechaError as exc:
+                    print(exc.code)
+                return "error"
+        raise Problem()
+    """)
+    assert result["error"]["message"] == "error" and set(result["stdout"].splitlines()) == {"WRITE_SECTION"}
+    assert not result["modified"] and "changes" not in result
+
+
+def test_error_details_cannot_start_an_edit_after_rollback(run, backend):
+    result = run("""
+        from mecha_ghidra.errors import MechaError
+        def change():
+            db.write('first', lambda: None)
+            raise MechaError('TEST', 'example', details={'rows': (db.write('delayed', lambda: None) for _ in [1])})
+        db.write('group', change)
+    """)
+    assert result["error"]["type"] == "TEST" and result["error"]["message"] == "example"
+    assert "details" not in result["error"] and "hints" in result["error"]
+    assert not result["modified"] and "changes" not in result
+    assert backend.transactions == [("rolled_back", "Mecha: group")]
+    assert run("db.write('next', lambda: None)")["modified"]
+
+
+def test_unprintable_error_keeps_its_type_and_edit_state(run):
+    result = run("""
+        class Problem(Exception):
+            def __str__(self):
+                raise ValueError("formatting failed")
+        db.write("first", lambda: None)
+        raise Problem()
+    """)
+    assert result["status"] == "error" and result["error"]["type"] == "Problem"
+    assert result["modified"] and result["changes"][0]["example"] == "first"
+
+
+def test_nested_iterator_prefix_survives_display_truncation(run):
+    result = run("{'rows': iter(range(200))}", max_output_chars=256)
+    assert len(result["result"]["rows"]) < 200
+    assert run("len(_['rows']), _['rows'][-1]")["result"] == [200, 199]
+
+
+def test_conversion_failure_keeps_edits_and_stdout(run):
+    result = run("""
+        print("starting")
+        db.write("edit", lambda: None)
+        {"data": {1: "integer", "1": "string"}}
+    """)
+    assert result["status"] == "error", result
+    assert result["error"]["type"] == "RESULT_KEY_COLLISION"
+    assert result["modified"] and result["unsaved"] and result["changes"][0]["example"] == "edit"
+    assert result["stdout"] == "starting\n"
+
+
+@pytest.mark.parametrize("bits", [1024, 16_384])
+def test_large_integer_is_bounded_without_losing_the_result_or_state(run, bits):
+    result = run(f"print('ok')\ndb.write('edit', lambda: None)\n1 << {bits}", max_output_chars=256)
+    assert result["status"] == "ok" and result["result_type"] == "int", result
+    assert result["stdout"] == "ok\n" and result["modified"] and result["unsaved"]
+    assert result["truncated"] and len(serialize.json_text(result["result"])) <= 256
+    assert result["result"].startswith("0x")
+    assert run("_.bit_length()")["result"] == bits + 1
+
+
 def test_unknown_objects_never_fail_serialization(run):
     result = run("class Odd:\n    pass\n[Odd(), {1, 2}, b'ab', (1, 2), {3: 'k'}, float('nan'), object]")
     assert result["status"] == "ok"
@@ -180,10 +393,51 @@ def test_unknown_objects_never_fail_serialization(run):
 
 
 def test_stray_threads_are_reported(run):
+    from mecha_ghidra.server.envelope import render_execution
+
     result = run(
         "import threading, time\nthreading.Thread(target=time.sleep, args=(1.0,), name='left-behind').start()\n1"
     )
     assert result["stray_threads"] == ["left-behind"]
+    assert "new threads still running: left-behind" in render_execution(result)
+
+
+def test_concurrent_execution_does_not_claim_another_programs_threads(run, workspace, session):
+    from mecha_ghidra.runtime.backend import OpenSpec
+
+    assert workspace.start_open(OpenSpec("/other")).done.wait(5)
+    other = workspace.resolve("/other")
+    entered, resume, stop = threading.Event(), threading.Event(), threading.Event()
+    other.namespace.update(entered=entered, resume=resume)
+    workers = []
+    session.namespace.update(stop=stop, workers=workers)
+    job = workspace.jobs.create("execute", other.key)
+    wait = other.execute("entered.set()\nresume.wait(5)\n42", timeout=10, max_output_chars=100)
+    assert other.submit(job, wait, wait=1)
+    try:
+        assert entered.wait(5)
+        result = run("""
+            import threading
+            def wait_here():
+                stop.wait(5)
+            worker = threading.Thread(target=stop.wait, args=(5,), name='our-worker')
+            worker.start()
+            workers.append(threading.Thread(target=wait_here, name='our-target'))
+            workers[0].start()
+            workers.append(threading.Thread(target=stop.wait, args=(5,), name='unattributed'))
+            workers[1].start()
+        """)
+        resume.set()
+        assert job.done.wait(5) and job.result["result"] == 42
+        assert result["stray_threads"] == ["our-target", "our-worker"]
+        assert not job.result.get("stray_threads")
+    finally:
+        resume.set()
+        stop.set()
+        if "worker" in session.namespace:
+            session.namespace["worker"].join(5)
+        for thread in workers:
+            thread.join(5)
 
 
 def test_write_goes_through_one_named_transaction(run, backend):
@@ -206,6 +460,117 @@ def test_nested_writes_join_the_outer_transaction(run, backend, session):
         "def both():\n    db.write('inner one', lambda: 1)\n    db.write('inner two', lambda: 2)\ndb.write('outer', both)"
     )
     assert backend.transactions == [("committed", "Mecha: outer")]
+
+
+def test_write_refuses_work_deferred_until_result_conversion(run, backend):
+    result = run("""
+        def batch():
+            db.write("escaped", lambda: 1)
+            yield 1
+            raise ValueError("too late")
+        db.write("batch", batch)
+    """)
+    assert result["status"] == "error" and result["error"]["type"] == "BAD_ARGUMENT"
+    assert "changes" not in result and not result["unsaved"]
+    assert backend.transactions == [("rolled_back", "Mecha: batch")]
+    nested = run("db.write('outer', lambda: db.write('inner', lambda: iter([1])))")
+    assert nested["error"]["type"] == "BAD_ARGUMENT"
+    assert backend.transactions[-1] == ("rolled_back", "Mecha: outer")
+    assert run("async def later(): pass\ndb.write('async', later)")["error"]["type"] == "BAD_ARGUMENT"
+
+
+@pytest.mark.parametrize(
+    ("base", "hook", "data"),
+    [
+        ("list", "__iter__", "[1, 2]"),
+        ("tuple", "__iter__", "[1, 2]"),
+        ("set", "__iter__", "[1, 2]"),
+        ("frozenset", "__iter__", "[1, 2]"),
+        ("list", "__len__", "[1, 2]"),
+        ("dict", "items", "{'n': 2}"),
+        ("UserDict", "__iter__", "{'n': 2}"),
+    ],
+)
+def test_write_rejects_custom_traversal_before_calling_it(run, backend, base, hook, data):
+    response = run(f"""
+        from collections import UserDict
+        calls = []
+        class Rows({base}):
+            def {hook}(self):
+                calls.append('called')
+                db.write('escaped', lambda: None)
+                return super().{hook}()
+        def batch():
+            db.write('first', lambda: None)
+            return {{'nested': [Rows({data})]}}
+        db.write('batch', batch)
+    """)
+    assert response["status"] == "error" and response["error"]["type"] == "BAD_ARGUMENT", response
+    assert not response["modified"] and "changes" not in response
+    assert run("calls")["result"] == []
+    assert backend.transactions == [("rolled_back", "Mecha: batch")]
+
+
+def test_write_allows_eager_container_types_and_inherited_traversal(run, backend):
+    response = run("""
+        from collections import Counter, OrderedDict, UserDict, defaultdict, namedtuple
+        class Rows(list):
+            pass
+        class Index(dict):
+            pass
+        Pair = namedtuple('Pair', 'a b')
+        rows = Rows([Pair(1, 2), {3}, frozenset({4}), Index(a=5), Counter('aa'),
+                     defaultdict(int, b=6), OrderedDict(c=7), UserDict(d=8)])
+        returned = db.write('eager', lambda: rows)
+        assert returned is rows
+        returned
+    """)
+    assert response["result"] == [[1, 2], [3], [4], {"a": 5}, {"a": 2}, {"b": 6}, {"c": 7}, {"d": 8}]
+    assert backend.transactions == [("committed", "Mecha: eager")]
+
+
+def test_write_rejects_shadowed_items_and_allows_explicit_collection(run, backend):
+    response = run("""
+        class Index(dict):
+            pass
+        index = Index(a=1)
+        calls = []
+        def items():
+            calls.append('called')
+            db.write('applied', lambda: None)
+            return dict.items(index)
+        index.items = items
+        db.write('implicit', lambda: index)
+    """)
+    assert response["error"]["type"] == "BAD_ARGUMENT"
+    assert run("calls")["result"] == []
+    collected = run("db.write('explicit', lambda: dict(index.items()))")
+    assert collected["result"] == {"a": 1}
+    assert run("calls")["result"] == ["called"]
+    assert backend.transactions == [("rolled_back", "Mecha: implicit"), ("committed", "Mecha: explicit")]
+
+
+def test_write_boundaries_follow_the_callback_even_on_a_borrowed_program(run, session, workspace, backend):
+    from mecha_ghidra.runtime.backend import OpenSpec
+
+    assert workspace.start_open(OpenSpec("/other")).done.wait(5)
+    assert run("other = programs['/other']")["status"] == "ok"
+    for expression in (
+        "db.write('outer', lambda: other.write('escaped', lambda: 1))",
+        "other.write('outer', lambda: db.write('escaped', lambda: 1))",
+        "db.write('outer', other.save)",
+        "db.write('outer', other.undo)",
+        "db.write('outer', db.rollback_open_transaction)",
+        "other.write('outer', lambda: db._decompiler.c_code(None))",
+        "db.write('outer', lambda: other._decompiler.results(None))",
+    ):
+        result = run(expression)
+        assert result["error"]["type"] == "WRITE_SECTION", result
+        assert backend.transactions[-1] == ("rolled_back", "Mecha: outer")
+    assert not backend.undo_stack
+    assert run("other.write('group', lambda: other.write('nested', lambda: 7))")["result"] == 7
+    assert backend.undo_stack == ["Mecha: group"]
+    assert session.program.changed is False
 
 
 def test_changes_before_a_failure_are_reported(run):
@@ -353,6 +718,56 @@ def test_cancel_during_native_write_rolls_back(session, workspace, backend):
     assert ("rolled_back", "Mecha: waiting edit") in backend.transactions
 
 
+@pytest.mark.parametrize("shape", ["rows", "mapping", "scalars"])
+def test_cancel_during_write_result_validation_stops_the_scan(run, session, backend, monkeypatch, shape):
+    from mecha_ghidra.errors import ExecutionInterrupted
+
+    visited = []
+
+    class Marker:
+        @property
+        def to_wire(self):
+            visited.append(self)
+            return None
+
+    if shape == "mapping":
+        rows = {"first": Marker(), **dict.fromkeys(range(4096)), "last": Marker()}
+    else:
+        middle = [{"i": i} for i in range(4096)] if shape == "rows" else [None] * 4096
+        rows = [Marker(), *middle, Marker()]
+    session.namespace["rows"] = rows
+
+    def check_cancelled():
+        if visited:
+            raise ExecutionInterrupted("cancelled")
+
+    monkeypatch.setattr(session, "check_cancelled", check_cancelled)
+    result = run("db.write('batch', lambda: rows)")
+    assert result["status"] == "cancelled" and not result["modified"]
+    assert len(visited) == 1
+    assert backend.transactions == [("rolled_back", "Mecha: batch")]
+
+
+def test_write_detects_the_deadline_before_the_timer_runs(run, session, backend, monkeypatch):
+    from types import SimpleNamespace
+
+    from mecha_ghidra.runtime import session as sessions
+
+    now = time.monotonic()
+    monkeypatch.setattr(sessions, "time", SimpleNamespace(monotonic=lambda: now))
+
+    def slow_callback():
+        nonlocal now
+        now += 60
+        return [0] * 4096
+
+    session.namespace["slow_callback"] = slow_callback
+    result = run("db.write('late', slow_callback)")
+    assert result["status"] == "timeout" and not result["modified"]
+    assert backend.transactions == [("rolled_back", "Mecha: late")]
+    assert run("db.write('next', lambda: 42)")["result"] == 42
+
+
 def test_background_db_write_cannot_join_a_managed_transaction(run):
     result = run("""
         from concurrent.futures import ThreadPoolExecutor
@@ -367,3 +782,33 @@ def test_background_db_write_cannot_join_a_managed_transaction(run):
         db.write("managed edit", group)
     """)
     assert result["result"] == "BUSY"
+
+
+@pytest.mark.parametrize("end", ["", "42", "raise RuntimeError('stop')"])
+def test_reserved_result_cleanup_belongs_to_its_execution(run, monkeypatch, end):
+    monkeypatch.setattr(serialize, "MAX_ITERATED_ITEMS", 2)
+    response = run(f"""
+        def values():
+            try:
+                yield from range(10)
+            finally:
+                db.write("cleanup", lambda: 1)
+        result = map(str, values())
+        next(result)
+        {end}
+    """)
+    assert response["status"] == ("error" if end.startswith("raise") else "ok"), response
+    assert response["modified"] and response["changes"][0]["example"] == "cleanup"
+    later = run("40+2")
+    assert later["result"] == 42 and not later["modified"] and "changes" not in later
+
+
+def test_bad_error_details_cannot_hide_original_error_or_changes(run):
+    result = run("""
+        from mecha_ghidra.errors import MechaError
+        db.write('edit', lambda: None)
+        raise MechaError('OOPS', 'failed', details={1: 'first', '1': 'second'})
+    """)
+    assert result["error"]["type"] == "OOPS" and result["error"]["message"] == "failed"
+    assert result["modified"] and result["changes"][0]["example"] == "edit"
+    assert "details" not in result["error"]

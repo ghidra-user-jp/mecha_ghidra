@@ -1,7 +1,8 @@
 """Plain result types of the ``db`` API.
 
 Every model is a frozen snapshot that serializes to JSON on its own
-(``to_wire``); addresses are ints in Python and hex strings in results.
+(``to_wire``). Plain offsets are ints in Python and hex strings in results.
+Named spaces keep Ghidra's address text in both.
 ``raw`` is the Ghidra object behind the model, for anything the API does not
 cover.
 """
@@ -96,6 +97,11 @@ class Xref(Model):
     target: str | None = None
     is_call: bool = False
     raw: Any = field(default=None, repr=False, compare=False)
+    # Reference has no public getProgram(). Keep the open instance, since
+    # the database ID can survive closing and reopening the same project file.
+    _program: Any = field(default=None, repr=False, compare=False)
+    # A rebase can move an identical reference into the old source address.
+    _image_base: Any = field(default=None, repr=False, compare=False)
     _address_fields = ("from_address", "to_address")
 
 
@@ -103,12 +109,14 @@ class Xref(Model):
 class String(Model):
     """A defined string.  ``xrefs`` is filled only when asked for."""
 
-    address: int
+    address: int | str
     value: str
     length: int
     type: str = "string"
     xrefs: list[Xref] | None = None
     raw: Any = field(default=None, repr=False, compare=False)
+    # A structure edit can reuse a component index for a different field.
+    _component: tuple[str, int] | None = field(default=None, repr=False, compare=False)
     _address_fields = ("address",)
 
     def to_wire(self) -> Any:

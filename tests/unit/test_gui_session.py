@@ -122,6 +122,16 @@ def test_a_cancel_inside_a_write_section_is_reported_as_cancelled(session):
     assert (job.result["status"], job.result["error"]["type"]) == ("cancelled", "CANCELLED"), job.result
 
 
+def test_a_write_cannot_start_the_other_programs_decompiler_on_swing(session, monkeypatch):
+    other = session.workspace.start_open(OpenSpec(path="/other.exe"))
+    assert other.done.wait(5) and other.result["status"] == "ok"
+    # No JVM needed. A write must stop before the decompiler touches the function or its cache.
+    monkeypatch.setattr("mecha_ghidra.api.database.to_function", lambda *_: object())
+    result = run(session, """db.write("one", lambda: programs["/other.exe"].decompile("main"))""")
+    assert result["status"] == "error" and result["error"]["type"] == "WRITE_SECTION", result
+    assert session.handle.program.finished[-1].status == "ABORTED"
+
+
 def test_a_transaction_left_open_by_the_code_is_reported_with_what_to_do(session):
     leaked = run(session, "tx = program.startTransaction('left open by the model')\n1")
     reported = leaked["open_transaction"]

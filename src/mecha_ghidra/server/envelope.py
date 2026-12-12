@@ -17,10 +17,11 @@ from jsonschema import Draft202012Validator
 from mcp.types import CallToolResult, TextContent
 
 from mecha_ghidra.errors import MechaError
+from mecha_ghidra.runtime.serialize import utf8_safe
 
 logger = logging.getLogger(__name__)
 
-ERROR_STATUSES = frozenset({"error", "timeout", "cancelled"})
+ERROR_STATUSES = frozenset({"error", "timeout", "cancelled", "busy"})
 _ENVELOPE_KEYS = frozenset(
     {
         "status",
@@ -76,12 +77,19 @@ def _truncation_line(truncated: dict[str, Any]) -> str:
     kind = truncated.get("kind")
     if kind == "string":
         shown = f"showing the first {truncated.get('shown_chars')} of {truncated.get('total_chars')} characters"
+    elif kind == "iteration":
+        shown = "iterator limit reached"
     else:
-        shown = f"showing {truncated.get('shown_items')} of {truncated.get('total_items')} items"
+        if "kept_items" in truncated:
+            shown = f"showing {truncated['shown_items']} of the first {truncated['kept_items']} items, more exist"
+        else:
+            shown = f"showing {truncated.get('shown_items')} of {truncated.get('total_items')} items"
+        more = truncated.get("omitted_keys_more")
         if truncated.get("omitted_keys"):
-            more = truncated.get("omitted_keys_more")
             keys = ", ".join(str(key) for key in truncated["omitted_keys"])
             shown += f"; omitted: {keys}" + (f" and {more} more" if more else "")
+        elif more:
+            shown += f", {more} keys omitted"
         nested = truncated.get("cut_values") or (
             {"[0]": truncated["first_item"]} if truncated.get("first_item") else None
         )
@@ -148,7 +156,7 @@ def render_execution(envelope: dict[str, Any]) -> str:
             f"{transaction.get('hint', '')}".rstrip()
         )
     if envelope.get("stray_threads"):
-        lines.append("--- threads left running by the code: " + ", ".join(envelope["stray_threads"]))
+        lines.append("--- new threads still running: " + ", ".join(envelope["stray_threads"]))
     if envelope.get("busy_with"):
         lines.append("--- busy with: " + compact(envelope["busy_with"]))
     if envelope.get("hint"):
@@ -188,13 +196,15 @@ def render(tool_name: str, result: dict[str, Any]) -> str:
         return render_execution(result)
     if tool_name == "search":
         return render_search(result)
-    if result.get("status") in ERROR_STATUSES or result.get("status") in ("running", "busy"):
+    if result.get("status") in ERROR_STATUSES or result.get("status") == "running":
         return render_execution(result)
     return json.dumps(result, ensure_ascii=False, indent=1)
 
 
 def to_call_result(tool_name: str, result: dict[str, Any], validator: Draft202012Validator) -> CallToolResult:
     """Validate ``result`` against the tool's output schema and build the MCP result."""
+    # Also cover stdout, errors, edit descriptions and job replies outside the result converter.
+    result = utf8_safe(result)
     problem = next(iter(validator.iter_errors(result)), None)
     if problem is not None:
         logger.error("%s produced a result that violates its output schema: %s", tool_name, problem.message)

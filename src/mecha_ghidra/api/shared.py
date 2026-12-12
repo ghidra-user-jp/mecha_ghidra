@@ -20,9 +20,11 @@ Rules carried over from v1 and checked again against a Ghidra 12.2 server:
 
 from __future__ import annotations
 
+import re
 from typing import Any, Callable
 
 from mecha_ghidra.errors import GUI_UNSUPPORTED, OPEN_TRANSACTION, READ_ONLY, MechaError
+from mecha_ghidra.runtime.headless import open_domain_program
 
 NOT_SHARED_PROJECT = "NOT_SHARED_PROJECT"
 NOT_CONNECTED = "NOT_CONNECTED"
@@ -54,6 +56,22 @@ def _checkin_handler(comment: str, keep_checked_out: bool) -> Any:
     from ghidra.framework.data import DefaultCheckinHandler
 
     return DefaultCheckinHandler(comment, keep_checked_out, False)
+
+
+def _kept_copy(folder: Any, name: str, before: set[str], digest: Any) -> str | None:
+    """Ghidra renames the local copy to name.keep, name.keep.1, ... with a new file ID."""
+    pattern = re.compile(re.escape(name) + r"\.keep(?:\.[1-9][0-9]*)?")
+    candidates = []
+    for item in folder.getFiles():
+        candidate = str(item.getName())
+        if candidate in before or not pattern.fullmatch(candidate) or item.isVersioned():
+            continue
+        if digest and item.getMetadata().get("Executable SHA256") != digest:
+            continue
+        candidates.append(candidate)
+    if len(candidates) != 1:
+        return None
+    return f"{str(folder.getPathname()).rstrip('/')}/{candidates[0]}"
 
 
 def _java_class(exc: BaseException) -> str:
@@ -97,7 +115,8 @@ def _failure(operation: str, exc: BaseException) -> MechaError:
         return MechaError(
             "FILE_IN_USE",
             message,
-            hint="Ghidra needs the program saved and idle: db.save() first, and end any open transaction.",
+            hint="End open transactions and release any other consumers holding the program. "
+            "Check db.shared.status() for unsaved changes before retrying.",
         )
     if "UserAccess" in name or "ReadOnly" in name:
         return MechaError(
@@ -113,12 +132,6 @@ class Shared:
 
     def __init__(self, session: Any):
         self._session = session
-        # Version shown by a read-only view (file not checked out); the view does not follow later check-ins.
-        self._view_version: int | None = None
-        try:
-            self._note_view_version()
-        except Exception:
-            self._view_version = None
 
     # ------------------------------------------------------------------ plumbing
 
@@ -167,22 +180,16 @@ class Shared:
             )
         return repository
 
-    def _note_view_version(self) -> None:
-        domain_file = self._session.handle.domain_file
-        if domain_file is not None and domain_file.isVersioned() and not domain_file.isCheckedOut():
-            self._view_version = int(domain_file.getLatestVersion())
-        else:
-            self._view_version = None
-
     def _state(self, repository: Any) -> dict[str, Any]:
         domain_file = self._file()
         versioned = bool(domain_file.isVersioned())
         checked_out = versioned and bool(domain_file.isCheckedOut())
         latest = int(domain_file.getLatestVersion()) if versioned else None
+        view_version = self._session.handle.view_version
         if checked_out:
             version: int | None = int(domain_file.getVersion())
         else:
-            version = latest if self._view_version is None else self._view_version
+            version = latest if view_version is None else view_version
         state: dict[str, Any] = {
             "versioned": versioned,
             "checked_out": checked_out,
@@ -248,9 +255,7 @@ class Shared:
 
     def _forget_caches(self) -> None:
         """Decompiler output and the string table were built from the program as it was."""
-        db = self._session.db
-        db.dispose()
-        db._string_table._version = None
+        self._session.db.dispose()
 
     def _begin(self, operation: str) -> Any:
         """Checks shared by every call that changes something; returns the project's ``DomainFile``."""
@@ -276,6 +281,7 @@ class Shared:
             )
         self._repository(required=True)
         self._refresh()
+        session.check_cancelled()
         return self._file()
 
     def _require_saved(self, operation: str, *, read_only_view: bool = False) -> None:
@@ -300,34 +306,78 @@ class Shared:
             self._session.check_cancelled()
             raise _failure(operation, exc) from exc
 
-    def _reopen(self, operation: str, between: Callable[[], Any] | None = None) -> None:
-        """Release the program object, run ``between`` while the file is not in use, open the program again.
+    def _reopen(
+        self, operation: str, between: Callable[[], Any] | None = None, *, already_changed: bool = False
+    ) -> None:
+        """Release our consumer, run ``between``, then open the program again.
 
-        ``program``, ``flat`` and ``db`` then refer to the new object; models
-        fetched earlier still hold the old one.
+        Another consumer can keep the original Program alive. Refresh
+        ``program``, ``flat`` and ``db`` even if Ghidra returns the same object.
         """
         session = self._session
         handle = session.handle
         self._forget_caches()
-        handle.program.release(handle.consumer)
-        try:
-            if between is not None:
-                self._run(operation, between)
-        finally:
+        with handle.reopening(session.backend) as target:
+            # Release can itself destroy unsaved edits. Once it starts, finish the
+            # operation and restore the binding even if cancellation arrives.
+            # A granted checkout has already crossed that boundary.
+            if not already_changed:
+                session.check_commit_allowed()
+            handle.program.release(handle.consumer)
             try:
-                # Never cancellable: a session left without a program is worse than a late timeout.
-                program = handle.domain_file.getDomainObject(handle.consumer, True, False, _dummy_monitor())
-            except Exception as exc:
-                raise MechaError(
-                    "REOPEN_FAILED",
-                    f"{session.name} could not be opened again after {operation}: {_java_message(exc)}",
-                    hint="Call open_program again.",
-                ) from exc
-            handle.program = program
-            namespace = session.namespace
-            namespace["program"] = namespace["currentProgram"] = program
-            namespace["flat"] = session.backend.flat_api(handle, session.monitor)
-            self._note_view_version()
+                if between is not None:
+                    self._run(operation, between)
+            finally:
+                try:
+                    # Never cancellable: a session left without a program is worse than a late timeout.
+                    program, version = open_domain_program(handle.domain_file, handle.consumer, _dummy_monitor())
+                except Exception as exc:
+                    # Calls admitted during reopening must not run on the released object.
+                    session.workspace._forget(session)
+                    raise MechaError(
+                        "REOPEN_FAILED",
+                        f"{session.name} could not be opened again after {operation}: {_java_message(exc)}",
+                        hint="Call open_program again.",
+                    ) from exc
+                try:
+                    # While the previous version was closed, another project
+                    # could rename a different file to this path.
+                    target.require_identity(program.getDomainFile())
+                    target.require_identity(handle.domain_file)
+                except BaseException:
+                    try:
+                        program.release(handle.consumer)
+                    finally:
+                        session.workspace._forget(session)
+                    raise
+                handle.program = program
+                handle.view_version = version
+                if operation == "update":
+                    session._record_change("update", f"Opened read-only version {version}")
+                namespace = session.namespace
+                namespace["program"] = namespace["currentProgram"] = program
+                namespace["flat"] = session.backend.flat_api(handle, session.monitor)
+
+    def _undo_checkout(self, domain_file: Any, keep: bool) -> None:
+        def undo() -> None:
+            try:
+                domain_file.undoCheckout(keep)
+            except Exception:
+                # The session remains bound during reopening. Only the old
+                # Program can tell us whether our release closed it.
+                handle = self._session.handle
+                try:
+                    discarded = handle.unsaved(self._session.backend) and handle.program.isClosed()
+                except Exception:
+                    discarded = False  # Preserve the original refusal if closure is unknown.
+                if discarded:
+                    self._session._record_change("discard", "Discarded unsaved edits before undo_checkout failed")
+                raise
+            # Record the effect before reopening. A late cancellation can hide the
+            # return value of the snippet, but the checkout was actually given up.
+            self._session._record_change("undo_checkout", f"Released checkout (keep={keep})")
+
+        self._reopen("undo_checkout", undo)
 
     def __repr__(self) -> str:
         return "<db.shared: status(), add(comment), checkout(), checkin(comment), update(), undo_checkout()>"
@@ -348,7 +398,10 @@ class Shared:
         return self._run("status", lambda: self._state(repository))
 
     def add(self, comment: str) -> dict:
-        """Add this program to version control on the Ghidra Server (share a private project file) as version 1; it is not checked out afterwards."""
+        """Add a private project file to version control on the Ghidra Server as version 1.
+
+        Check checked_out if another consumer holds the program open.
+        """
         domain_file = self._begin("add")
         text = (comment or "").strip()
         if not text:
@@ -363,8 +416,13 @@ class Shared:
             )
         self._require_saved("add")
         monitor = self._monitor()
+
+        def add_version() -> None:
+            domain_file.addToVersionControl(text, False, monitor)
+            self._session._record_change("add", "Added to version control as version 1")
+
         # Ghidra would keep an open file checked out exclusively; closed, the add ends with the file free for everyone.
-        self._reopen("add", lambda: domain_file.addToVersionControl(text, False, monitor))
+        self._reopen("add", add_version)
         return self._status()
 
     def checkout(self, exclusive: bool = False) -> dict:
@@ -382,6 +440,7 @@ class Shared:
                 note += " (not exclusively; undo_checkout() and checkout(exclusive=True) to change that)"
             return self._status(note=note)
         self._require_saved("checkout", read_only_view=True)
+        self._session.check_commit_allowed()
         granted = self._run("checkout", lambda: domain_file.checkout(bool(exclusive), self._monitor()))
         if not granted:
             raise MechaError(
@@ -390,11 +449,16 @@ class Shared:
                 hint="db.shared.status() lists other_checkouts. checkout() without exclusive works, but then a "
                 "check-in after theirs needs a merge, which headless Ghidra cannot do.",
             )
-        self._reopen("checkout")  # the open object is the read-only view; the checked-out file is a new one
+        self._session._record_change("checkout", f"Acquired checkout (exclusive={bool(exclusive)})")
+        self._reopen("checkout", already_changed=True)
         return self._status()
 
     def checkin(self, comment: str, *, keep_checked_out: bool = True) -> dict:
-        """Check in (commit) the saved program to the Ghidra Server as a new version; keep_checked_out=False also gives the checkout up."""
+        """Check in (commit) the saved program to the Ghidra Server as a new version.
+
+        keep_checked_out=False requests release. Check the returned checked_out field:
+        Ghidra keeps the checkout when another consumer holds the program open.
+        """
         domain_file = self._begin("checkin")
         text = (comment or "").strip()
         if not text:
@@ -415,7 +479,7 @@ class Shared:
         if not domain_file.modifiedSinceCheckout():
             note = "nothing was saved since the checkout; no version was created"
             if not keep_checked_out:
-                self._reopen("undo_checkout", lambda: domain_file.undoCheckout(False))
+                self._undo_checkout(domain_file, False)
                 note += "; the checkout was given up"
             return self._status(note=note)
         if domain_file.canMerge():
@@ -426,13 +490,35 @@ class Shared:
                 hint=_MERGE_HINT,
             )
         monitor = self._monitor()
+        # A headless check-in can only commit against the current checkout.
+        # The repository's latest version may already have advanced by the
+        # time we reopen, so derive the committed version from that checkout.
+        new_version = int(domain_file.getVersion()) + 1
+
+        def checkin_version() -> None:
+            domain_file.checkin(_checkin_handler(text, keep_checked_out), monitor)
+            # A version was committed even if the checkout state cannot be read.
+            try:
+                checked_out = str(bool(domain_file.isCheckedOut()))
+            except Exception:
+                checked_out = "unknown"
+            self._session._record_change(
+                "checkin",
+                f"Checked in version {new_version} "
+                f"(requested keep_checked_out={keep_checked_out}, checked_out={checked_out})",
+            )
+
         if keep_checked_out:
-            self._run("checkin", lambda: domain_file.checkin(_checkin_handler(text, True), monitor))
+            self._session.check_commit_allowed()
+            self._run("checkin", checkin_version)
             self._forget_caches()  # Ghidra restored the open program from the new version
         else:
             # Ghidra silently keeps the checkout of a file that is open.
-            self._reopen("checkin", lambda: domain_file.checkin(_checkin_handler(text, False), monitor))
-        return self._status()
+            self._reopen("checkin", checkin_version)
+        state = self._status()
+        if not keep_checked_out and state["checked_out"]:
+            state["note"] = f"Checked in version {new_version}, but Ghidra kept the checkout. Check other consumers."
+        return state
 
     def update(self) -> dict:
         """Update this program to the latest version on the Ghidra Server (pull what others checked in)."""
@@ -444,7 +530,7 @@ class Shared:
                 hint="db.shared.add(comment) shares it.",
             )
         if not domain_file.isCheckedOut():
-            if self._view_version == int(domain_file.getLatestVersion()):
+            if self._session.handle.view_version == int(domain_file.getLatestVersion()):
                 return self._status(note="already at the latest version")
             self._require_saved("update", read_only_view=True)
             self._reopen("update")
@@ -459,7 +545,13 @@ class Shared:
                 f"version {int(domain_file.getLatestVersion())}; following it needs a merge",
                 hint=_MERGE_HINT,
             )
+        self._session.check_commit_allowed()
         self._run("update", lambda: domain_file.merge(True, self._monitor()))
+        try:
+            description = f"Updated checkout to version {int(domain_file.getVersion())}"
+        except Exception:
+            description = "Updated checkout"
+        self._session._record_change("update", description)
         self._forget_caches()  # the open program now shows the newer version
         return self._status()
 
@@ -468,16 +560,18 @@ class Shared:
         domain_file = self._begin("undo_checkout")
         if not (domain_file.isVersioned() and domain_file.isCheckedOut()):
             return self._status(note="not checked out; nothing to undo")
-        if keep:
-            self._require_saved("undo_checkout(keep=True)")
+        if not keep:
+            self._undo_checkout(domain_file, False)
+            return self._status()
+        self._require_saved("undo_checkout(keep=True)")
         folder = domain_file.getParent()
         before = {str(item.getName()) for item in folder.getFiles()}
-        self._reopen("undo_checkout", lambda: domain_file.undoCheckout(bool(keep)))
-        kept = sorted({str(item.getName()) for item in folder.getFiles()} - before)
-        if kept:
-            path = str(folder.getPathname()).rstrip("/")
-            return self._status(kept=[f"{path}/{name}" for name in kept])
-        return self._status()
+        digest = domain_file.getMetadata().get("Executable SHA256")
+        self._undo_checkout(domain_file, True)
+        kept = _kept_copy(folder, self._session.name, before, digest)
+        if kept is None:
+            return self._status(note="The checkout was released, but the saved copy could not be identified.")
+        return self._status(kept=[kept])
 
 
 __all__ = ["Shared"]

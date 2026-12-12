@@ -26,6 +26,15 @@ def test_digest_fits_its_budget_and_names_the_whole_api():
             assert f" {name}" in digest, f"{cls.__name__}.{name} is missing from the digest"
 
 
+def test_digest_distinguishes_addressable_models_from_segment_bounds():
+    digest = build_digest()
+    refs = next(line for line in digest.splitlines() if line.startswith("# Ref ="))
+    assert "any model" not in refs and "Segment" not in refs
+    for model in ("Function", "Symbol", "String", "Data", "Instruction", "Xref"):
+        assert model in refs
+    assert "db.segments[0].start" in digest
+
+
 def test_every_public_member_is_documented():
     for cls in (Database, Functions, Function, Types):
         for name, kind, value in public_members(cls):
@@ -101,7 +110,9 @@ def test_exact_names_return_full_text():
     assert "db.xrefs_to" in recipe["text"]
     assert index.search("callers_of_imports")["detail"]["name"] == "recipe:callers_of_imports"
     assert "USER_DEFINED" in index.search("SourceType")["detail"]["text"]
-    assert "from_address" in index.search("Xref")["detail"]["text"]
+    xref = index.search("Xref")["detail"]["text"]
+    assert "from_address" in xref and "_program" not in xref
+    assert "_program" not in next(line for line in build_digest().splitlines() if line.startswith("# Xref:"))
 
 
 def test_scope_and_feature_filters():

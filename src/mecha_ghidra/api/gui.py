@@ -24,7 +24,7 @@ class Gui:
         return self._context.backend.gui_context(self._context)
 
     def show(self, ref: Ref) -> dict:
-        """Bring this program's tab to the front in Ghidra and move its listing to ``ref``; reports what was confirmed."""
+        """Bring this program's tab to the front and move to ``ref``. Pending moves expire if the call is cancelled."""
         self._context.check_cancelled()
         address = to_address(self._context.program, ref)
         return self._context.backend.gui_show(self._context, address)
