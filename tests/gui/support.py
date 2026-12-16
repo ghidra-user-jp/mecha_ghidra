@@ -15,6 +15,7 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -106,6 +107,31 @@ async def call(client: Any, tool: str, arguments: dict[str, Any] | None = None) 
         assert time.monotonic() < deadline, f"{tool} did not finish: {result}"
         result = structured(await client.call_tool("job", {"job_id": result["job_id"], "wait_seconds": 20}))
     return result
+
+
+async def wait_until_ready(
+    client: Any,
+    log: Callable[[], str],
+    *,
+    accept: Callable[[dict], bool] | None = None,
+    seconds: float = READY_SECONDS,
+) -> tuple[dict, list[str]]:
+    """Wait for a usable listing, keeping one deadline across startup and busy replies."""
+    stages: list[str] = []
+    listing = None
+    with anyio.move_on_after(seconds):
+        while True:
+            listing = await call(client, "list_programs")
+            if listing["status"] == "ok":
+                if accept is None or accept(listing):
+                    return listing, stages
+            elif listing["status"] == "error" and listing["error"]["type"] == "STARTUP_PENDING":
+                stages.append(listing["error"]["details"]["stage"])
+            else:
+                # The gate can open just before the reply deadline, leaving no time to list tabs.
+                assert listing["status"] == "busy" and listing["error"]["type"] == "BUSY", f"{listing}\n{log()}"
+            await anyio.sleep(0.2)
+    raise AssertionError(f"not ready after {seconds:g} s: {listing}\n{log()}")
 
 
 async def run(client: Any, code: str, program: str = PROGRAM, **options: Any) -> dict[str, Any]:

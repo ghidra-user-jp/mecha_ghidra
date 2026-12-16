@@ -22,7 +22,7 @@ import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 import anyio
 from jsonschema import Draft202012Validator
@@ -62,6 +62,7 @@ from mecha_ghidra.server.tools import INSTRUCTIONS, ToolDef, build_tools
 from mecha_ghidra.server.transports import http_lease, http_lease_is_new
 
 logger = logging.getLogger(__name__)
+T = TypeVar("T")
 
 API_RESOURCE = "ghidra://docs/api"
 RECIPES_RESOURCE = "ghidra://docs/recipes"
@@ -94,6 +95,20 @@ def package_version() -> str:
 
 def _busy(message: str) -> dict[str, Any]:
     return {"status": "busy", "error": {"type": BUSY, "message": message}}
+
+
+async def _run_with_slot(slots: threading.BoundedSemaphore, read: Callable[[], T]) -> T | None:
+    """Return None when full. A Java call may outlive the reply, so only its worker can free the slot."""
+
+    def worker() -> T | None:
+        if not slots.acquire(blocking=False):
+            return None
+        try:
+            return read()
+        finally:
+            slots.release()
+
+    return await anyio.to_thread.run_sync(worker, abandon_on_cancel=True)
 
 
 @dataclass(eq=False)
@@ -478,20 +493,13 @@ class MechaServer:
         session = binding.session
 
         def validate() -> bool:
-            # A deadline abandons the wait but may leave a GUI call blocked in Java.
-            # Hold the slot on the worker until that call actually returns.
-            if not self._validation_slots.acquire(blocking=False):
-                return False
-            try:
-                self.workspace.validate(binding)
-                return True
-            finally:
-                self._validation_slots.release()
+            self.workspace.validate(binding)
+            return True
 
         # Only validation may reach Ghidra. A late check can never dispatch code.
         with anyio.move_on_after(self._remaining(started)) as validation:
             await asyncio.wrap_future(self._journal.submit(job.set_program, session.key))
-            validated = await anyio.to_thread.run_sync(validate, abandon_on_cancel=True)
+            validated = await _run_with_slot(self._validation_slots, validate)
         if validation.cancel_called:
             return dict(_busy("Program validation exceeded the reply deadline. No code ran."), program=session.key)
         if not validated:
@@ -583,18 +591,8 @@ class MechaServer:
     async def _list_programs(self, _context: Any, _arguments: Any, started: float) -> dict[str, Any]:
         owner = self._owner(_context, _arguments)
 
-        def read() -> dict[str, Any] | None:
-            # A timed-out Java call may still be waiting on the GUI. Keep its slot until it
-            # actually returns, so repeated list requests cannot accumulate blocked readers.
-            if not self._listing_slots.acquire(blocking=False):
-                return None
-            try:
-                return self.workspace.list(owner)
-            finally:
-                self._listing_slots.release()
-
         with anyio.move_on_after(self._remaining(started)) as lookup:
-            listing = await anyio.to_thread.run_sync(read, abandon_on_cancel=True)
+            listing = await _run_with_slot(self._listing_slots, lambda: self.workspace.list(owner))
         if lookup.cancel_called or listing is None:
             return _busy("The program list is not available yet. Try again.")
         running = [job.summary() for job in self.jobs.running() if job.owner == owner]

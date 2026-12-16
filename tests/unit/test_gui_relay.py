@@ -9,6 +9,7 @@ import signal
 import stat
 import sys
 import time
+from unittest.mock import AsyncMock
 
 import pytest
 from mcp import Client
@@ -22,6 +23,7 @@ from mecha_ghidra.gui.registry import ProjectRegistry, RuntimeRecord
 from mecha_ghidra.gui.relay import Relay, compatibility_problem, locate_runtime, routing_headers, unavailable
 from mecha_ghidra.server import app as app_module
 from tests.fakes import wait_until
+from tests.gui import support
 from tests.unit.gui_fakes import StandInRuntime, home_environment, make_project, registry_directory
 
 pytestmark = pytest.mark.anyio
@@ -38,6 +40,27 @@ SLOW = "import time\nfor _ in range(600):\n    time.sleep(0.05)\n'finished'"
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
+
+
+async def test_gui_listing_wait_keeps_startup_stages_and_retries_busy(monkeypatch):
+    busy = {"status": "busy", "error": {"type": "BUSY"}}
+    pending = {"status": "error", "error": {"type": "STARTUP_PENDING", "details": {"stage": "JVM"}}}
+    opened = {"status": "ok", "programs": [{"program": "/example"}]}
+    replies = [pending, busy, {"status": "ok", "programs": []}, busy, opened]
+    monkeypatch.setattr(support, "call", AsyncMock(side_effect=replies))
+    listing, stages = await support.wait_until_ready(None, str, accept=lambda row: bool(row["programs"]), seconds=5)
+    assert listing == opened and stages == ["JVM"]
+
+
+async def test_gui_listing_wait_fails_on_persistent_busy_or_startup_failure(monkeypatch):
+    busy = {"status": "busy", "error": {"type": "BUSY"}}
+    monkeypatch.setattr(support, "call", AsyncMock(return_value=busy))
+    with pytest.raises(AssertionError, match="not ready.*BUSY"):
+        await support.wait_until_ready(None, str, seconds=0.05)
+    failed = {"status": "error", "error": {"type": "STARTUP_FAILED"}}
+    monkeypatch.setattr(support, "call", AsyncMock(side_effect=[failed]))
+    with pytest.raises(AssertionError, match="STARTUP_FAILED"):
+        await support.wait_until_ready(None, str, seconds=1)
 
 
 @pytest.fixture
@@ -149,9 +172,11 @@ async def test_a_relay_gives_its_lease_back_once_its_client_is_gone(runtime, reg
         assert content((await ask(relay, call("open_program", {"path": "/bin/sample.exe"})))[-1])["status"] == "ok"
         await ask(relay, call("execute", {"code": "kept = bytearray(1000)"}, 3))
         session = workspace.sessions["/sample.exe"]
-        assert len(workspace._leases) == 1 and len(session.namespaces) == 1
+        assert len(workspace._leases.by_owner) == 1 and len(session.namespaces) == 1
         await relay.release()
-        assert await asyncio.to_thread(wait_until, lambda: not workspace._leases and not workspace.sessions, 10)
+        assert await asyncio.to_thread(
+            wait_until, lambda: not workspace._leases.by_owner and not workspace.sessions, 10
+        )
     assert not session.namespaces or session.closed
 
 
@@ -328,9 +353,9 @@ async def test_stdio_relays_started_by_the_cli_share_one_runtime(tmp_path, mode)
                 shared = await second.call_tool("execute", {"code": "'second relay'"})
                 assert shared.structured_content["program"] == "/sample.exe"
                 assert shared.structured_content["result"] == "second relay"
-                assert len(stand_in.app.workspace._leases) == 2
+                assert len(stand_in.app.workspace._leases.by_owner) == 2
             # The second client is gone: its relay gave the lease back, the first one's is untouched.
-            assert await asyncio.to_thread(wait_until, lambda: len(stand_in.app.workspace._leases) == 1, 10)
+            assert await asyncio.to_thread(wait_until, lambda: len(stand_in.app.workspace._leases.by_owner) == 1, 10)
             assert (await first.call_tool("execute", {"code": "1"})).structured_content["program"] == "/sample.exe"
             stand_in.stop()
             lock.release()

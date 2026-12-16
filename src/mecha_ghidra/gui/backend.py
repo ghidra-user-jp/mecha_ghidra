@@ -26,8 +26,6 @@ import logging
 import threading
 import time
 from dataclasses import dataclass
-from itertools import islice
-from pathlib import Path
 from typing import Any, Callable, TypeVar
 
 from mecha_ghidra.config import Settings
@@ -66,16 +64,13 @@ from mecha_ghidra.runtime.backend import (
     file_id as _file_id,
 )
 from mecha_ghidra.runtime.headless import (
-    MAX_IMPORT_MATCHES,
-    MAX_PROJECT_FILES,
-    PROGRAM_CONTENT_TYPE,
     describe_program,
     open_transaction_info,
-    shared_state,
     split_project_location,
     undo_marker,
 )
-from mecha_ghidra.runtime.paths import file_sha256, project_files_in, resolve_import_path
+from mecha_ghidra.runtime.paths import file_sha256, resolve_import_path
+from mecha_ghidra.runtime.project import PROGRAM_CONTENT_TYPE, ProjectLookup, list_project_files
 
 T = TypeVar("T")
 logger = logging.getLogger(__name__)
@@ -569,66 +564,36 @@ class GuiBackend:
 
     def project_files(self) -> list[dict[str, Any]]:
         tabs = self._tabs()
-        files = []
-        for domain_file in islice(project_files_in(self._active().getProjectData().getRootFolder()), MAX_PROJECT_FILES):
-            path = str(domain_file.getPathname())
-            entry: dict[str, Any] = {"path": path, "type": str(domain_file.getContentType())}
-            if path in tabs:
-                entry["open_in_ghidra"] = True
-            shared = shared_state(domain_file)
-            if shared is not None:
-                entry["shared"] = shared
-            files.append(entry)
-        return files
+        return list_project_files(self._active().getProjectData(), tabs=tabs)
 
     def locate(self, spec: OpenSpec, *, check_cancelled: Callable[[], None] | None = None) -> LocatedProgram:
         """Identify an existing project file. The GUI backend cannot import files."""
         path = spec.path.strip()
-        data = self._active().getProjectData()
-        local = Path(path).expanduser()
-        project_name = path.replace("\\", "/")
-        if path.startswith("/") or ("/" in project_name and not local.exists()):
-            existing = data.getFile("/" + project_name.lstrip("/"))
-            if existing is not None:
-                return LocatedProgram.capture(existing)
-        candidates = project_files_in(data.getRootFolder(), check_cancelled=check_cancelled)
-        name = path.replace("\\", "/").rsplit("/", 1)[-1]
-        if local.is_file():
+        lookup = ProjectLookup(self._active().getProjectData(), path, check_cancelled)
+        existing = lookup.by_path()
+        if existing is not None:
+            return LocatedProgram.capture(existing)
+        if lookup.local.is_file():
             # A file on disk: the project may hold it already (the same bytes), under any name.
             try:
                 local = resolve_import_path(path, self.settings.import_roots)
             except MechaError as exc:
                 raise unsupported(f"{path} cannot be looked up as a local file", _IMPORT_HINT) from exc
             digest = file_sha256(local, check_cancelled=check_cancelled)
-            matches = []
-            for item in candidates:
-                if str(item.getContentType()) != PROGRAM_CONTENT_TYPE:
-                    continue
-                target = LocatedProgram.capture(item).match_source(item.getMetadata(), digest)
-                if target is not None:
-                    matches.append(target)
-                    if len(matches) == MAX_IMPORT_MATCHES:
-                        break
-            if len(matches) > 1:
-                raise MechaError(
-                    "AMBIGUOUS_IMPORT",
-                    "Multiple project programs match the file.",
-                    hint="Use open_program with the exact project path of the copy you want.",
-                    details={"candidates": sorted(match.key for match in matches)},
-                )
-            if matches:
-                return matches[0]
+            match = lookup.by_digest(digest)
+            if match is not None:
+                return match
             raise unsupported(
                 f"{path} is a file on disk that is not in the Ghidra project; the GUI backend does not import files",
                 _IMPORT_HINT,
             )
-        named = [item for item in candidates if str(item.getName()) == path] if path == name else []
+        named = lookup.by_name()
         if len(named) == 1:
             return LocatedProgram.capture(named[0])
         if named:
             raise MechaError(
                 PROGRAM_NOT_FOUND,
-                f"{len(named)} project files are named {name!r}",
+                f"{len(named)} project files are named {path!r}",
                 hint="Pass the full project path: " + ", ".join(str(item.getPathname()) for item in named) + ".",
             )
         raise MechaError(

@@ -281,7 +281,7 @@ async def test_delete_waits_only_for_the_departing_lease_generation(http_server)
             finally:
                 resume.set()
         with anyio.fail_after(5):
-            while not a.closed or old in workspace._leases:
+            while not a.closed or old in workspace._leases.by_owner:
                 await anyio.sleep(0.02)
         check = await call_without_cookies(http_server, "execute", {"code": "program.changed", "lease_id": lease})
         assert check["program"] == "/b" and check["result"] is True, check

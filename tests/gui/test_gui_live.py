@@ -30,7 +30,6 @@ from tests.conftest import FIXTURE
 from tests.gui.support import (
     HUMAN,
     PROGRAM,
-    READY_SECONDS,
     ROOT,
     SECOND,
     TIME_SCALE,
@@ -44,6 +43,7 @@ from tests.gui.support import (
     structured,
     until,
     value,
+    wait_until_ready,
 )
 
 pytestmark = pytest.mark.anyio
@@ -95,20 +95,6 @@ def live(prepared, tmp_path_factory):
         assert not alive(runtime.process.pid), "the runtime is still running"
 
 
-async def wait_until_ready(client: Client, log) -> tuple[dict, list[str]]:
-    stages: list[str] = []
-    deadline = time.monotonic() + READY_SECONDS
-    while True:
-        listing = await call(client, "list_programs")
-        if listing["status"] == "ok":
-            return listing, stages
-        error = listing["error"]
-        assert error["type"] == "STARTUP_PENDING", f"{error}\n{log()}"
-        stages.append(error["details"]["stage"])
-        assert time.monotonic() < deadline, f"not ready after {READY_SECONDS:g} s: {stages[-1]}\n{log()}"
-        await anyio.sleep(0.2)
-
-
 async def test_the_server_answers_before_ghidra_is_up_and_names_what_is_pending(live):
     async with AnalysisClient(live.url) as client:
         assert len((await client.list_tools()).tools) == 6, "tools/list must not wait for the JVM"
@@ -116,10 +102,10 @@ async def test_the_server_answers_before_ghidra_is_up_and_names_what_is_pending(
         assert found["detail"]["name"] == "db.gui.show"
         listing, stages = await wait_until_ready(client, live.log)
         # Ready means the CodeBrowser runs; its "Launching Tool" progress dialog may still be closing.
-        deadline = time.monotonic() + 30
-        while listing["gui"]["modal_dialogs"] and time.monotonic() < deadline:
-            await anyio.sleep(0.2)
-            listing = await call(client, "list_programs")
+        if listing["gui"]["modal_dialogs"]:
+            listing, _ = await wait_until_ready(
+                client, live.log, accept=lambda row: not row["gui"]["modal_dialogs"], seconds=30
+            )
     assert stages, "the first call came before Ghidra was up and must have been told what is pending"
     assert all(any(word in stage for word in STAGE_WORDS) for stage in stages), stages
     assert "start-up: ready" in live.log()
@@ -985,11 +971,16 @@ async def test_a_relay_starts_a_detached_runtime_that_outlives_it(prepared, tmp_
             pid = record.pid
             assert registry.runtime_alive() and pid != os.getpid()
             assert record.endpoint.startswith("http://127.0.0.1:") and len(record.token) >= 32
-            await wait_until_ready(client, lambda: registry.log_path.read_text(errors="replace")[-6000:])
+
+            def log():
+                return registry.log_path.read_text(errors="replace")[-6000:]
+
+            listing, _ = await wait_until_ready(client, log)
             # --open reached the runtime the relay started: the program gets its tab once Ghidra is up.
-            deadline = time.monotonic() + 60 * TIME_SCALE
-            while not (listing := await call(client, "list_programs"))["programs"] and time.monotonic() < deadline:
-                await anyio.sleep(0.3)
+            if not listing["programs"]:
+                listing, _ = await wait_until_ready(
+                    client, log, accept=lambda row: bool(row["programs"]), seconds=60 * TIME_SCALE
+                )
             assert [entry["program"] for entry in listing["programs"]] == [SECOND], listing
             card = await call(client, "open_program", {"path": PROGRAM})
             assert card["status"] == "ok" and card["analysis"] == "already_analyzed"

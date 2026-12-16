@@ -208,7 +208,7 @@ def test_a_departed_client_closes_what_it_opened_and_leaves_the_servers_own_prog
     workspace.release_client("client-a")
     assert backend.files["/own.exe"].closed and "/own.exe" not in workspace.sessions
     assert workspace.sessions["/sample.exe"] is session and not backend.files["/sample.exe"].closed
-    assert "client-a" not in session.namespaces and "client-a" not in workspace._leases
+    assert "client-a" not in session.namespaces and "client-a" not in workspace._leases.by_owner
     assert workspace.resolve(None, "client-b") is session, "the next client still finds the --open program"
 
 
@@ -276,8 +276,9 @@ def test_import_lookup_reaches_files_beyond_the_listing_limit(tmp_path, monkeypa
     from types import SimpleNamespace
 
     from mecha_ghidra.gui.backend import GuiBackend
-    from mecha_ghidra.runtime.headless import MAX_PROJECT_FILES, HeadlessBackend
+    from mecha_ghidra.runtime.headless import HeadlessBackend
     from mecha_ghidra.runtime.paths import file_sha256
+    from mecha_ghidra.runtime.project import MAX_PROJECT_FILES
 
     binary = tmp_path / "local.bin"
     binary.write_bytes(b"sample")
@@ -307,6 +308,43 @@ def test_import_lookup_reaches_files_beyond_the_listing_limit(tmp_path, monkeypa
         assert backend.locate(OpenSpec(str(binary))).key == files[-1].getPathname()
         with pytest.raises(MechaError, match="PROGRAM_NOT_FOUND"):
             backend.locate(OpenSpec("/wrong/file0"))
+
+
+def test_import_options_are_checked_before_limiting_duplicate_matches(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from mecha_ghidra.gui.backend import GuiBackend
+    from mecha_ghidra.runtime.headless import HeadlessBackend
+    from mecha_ghidra.runtime.paths import file_sha256
+    from mecha_ghidra.runtime.project import MAX_IMPORT_MATCHES
+
+    binary = tmp_path / "sample.bin"
+    binary.write_bytes(b"same content")
+    digest = file_sha256(binary)
+
+    def copy(key, language):
+        return SimpleNamespace(
+            getContentType=lambda: "Program",
+            getPathname=lambda: key,
+            getFileID=lambda: key,
+            getMetadata=lambda: {"Executable SHA256": digest, "Language ID": language},
+        )
+
+    files = [copy(f"/copy{i}", "other") for i in range(MAX_IMPORT_MATCHES)]
+    files.append(copy("/requested", "x86:LE:32:default"))
+    folder = SimpleNamespace(getFiles=lambda: files, getFolders=list)
+    data = SimpleNamespace(getRootFolder=lambda: folder, getFile=lambda _: None)
+    project = SimpleNamespace(getProjectData=lambda: data)
+    headless = HeadlessBackend(Settings())
+    headless.project = project
+    gui = GuiBackend(Settings(backend="gui", project_location=tmp_path / "project.gpr"))
+    monkeypatch.setattr(gui, "_active", lambda: project)
+
+    assert headless.locate(OpenSpec(str(binary), language="x86:LE:32:default")).key == "/requested"
+    for backend in (headless, gui):
+        with pytest.raises(MechaError, match="AMBIGUOUS_IMPORT") as error:
+            backend.locate(OpenSpec(str(binary)))
+        assert error.value.details["candidates"] == sorted(item.getPathname() for item in files[:-1])
 
 
 def test_cancel_stops_hashing_before_the_next_chunk():
@@ -364,4 +402,4 @@ def test_cancel_stops_looking_for_duplicate_imports(workspace, backend, tmp_path
     monkeypatch.setattr(backend, "locate", lookup.locate)
     workspace.start_open(OpenSpec(str(binary)), job)
     assert job.done.wait(5) and job.result["status"] == "cancelled"
-    assert len(seen) == 1 and not workspace._selected_at
+    assert len(seen) == 1 and not workspace._leases._selected_at

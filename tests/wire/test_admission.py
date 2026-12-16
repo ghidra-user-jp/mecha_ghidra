@@ -640,6 +640,8 @@ async def test_timed_out_execute_bounds_the_number_of_blocked_validations(monkey
                     reply = await client.call_tool("execute", args)
                     assert reply.is_error and structured(reply)["status"] == "busy"
                 assert len(calls) == MAX_ACTIVE_VALIDATIONS
+                # Stalled validation must not consume the independent listing slots.
+                assert structured(await client.call_tool("list_programs", {}))["status"] == "ok"
                 resume.set()
                 while structured(await client.call_tool("execute", {"code": "42"}))["status"] != "ok":
                     await anyio.sleep(0.01)

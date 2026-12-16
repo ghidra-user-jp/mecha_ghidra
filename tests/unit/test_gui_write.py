@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 
 import pytest
 
@@ -84,7 +85,7 @@ def test_a_joined_commit_waits_for_the_database_checkpoint(boundary, program, mo
         result = pool.submit(boundary.transact, program, "Mecha: joined", join)
         try:
             assert flushing.wait(2)
-            with pytest.raises(TimeoutError):
+            with pytest.raises(FutureTimeoutError):
                 result.result(0.1)
         finally:
             finish.set()

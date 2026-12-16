@@ -106,7 +106,7 @@ def test_late_preopen_is_visible_and_does_not_replace_the_default(workspace):
     assert workspace.resolve("/late", "a") is workspace.resolve("/late", "b")
     for key in ("/early", "/late"):
         assert workspace.close(key, False, "a")["released"]
-    assert "a" not in workspace._leases and not workspace.visible_keys("a")
+    assert "a" not in workspace._leases.by_owner and not workspace.visible_keys("a")
     assert workspace.visible_keys("b") == ["/early", "/late"]
 
 
@@ -135,7 +135,7 @@ def test_retired_owner_cannot_publish_late_open_or_close_reconnected_client(work
     assert job.done.wait(5)
     assert job.result["error"]["type"] == "PROGRAM_NOT_OPEN"
     current = acquire(workspace, "/b", new)
-    assert wait_until(lambda: first.closed and owner not in workspace._leases)
+    assert wait_until(lambda: first.closed and owner not in workspace._leases.by_owner)
     assert workspace.resolve(None, new) is current
 
 
@@ -236,7 +236,7 @@ def test_lookup_and_unchanged_card_are_each_built_once(workspace, backend, monke
 
 def test_cancellation_during_analysis_preserves_previous_default(workspace, backend):
     a = acquire(workspace, "/a")
-    previous = dict(workspace._selected_at)
+    previous = dict(workspace._leases._selected_at)
     backend.analysis_seconds = 30
     job = Job("open_program", "/slow", owner="me")
     workspace.start_open(OpenSpec("/slow"), job)
@@ -248,7 +248,7 @@ def test_cancellation_during_analysis_preserves_previous_default(workspace, back
         job.cancel()
     assert job.done.wait(5) and job.result["status"] == "cancelled"
     assert workspace.resolve(None, "me") is workspace.resolve(None) is a
-    assert workspace._selected_at == previous
+    assert workspace._leases._selected_at == previous
 
 
 def test_earlier_open_finishing_late_does_not_change_selection(workspace, backend, monkeypatch):
@@ -341,7 +341,7 @@ def test_request_order_precedes_attaching_the_open_thread(workspace, backend, mo
         resume.set()
     assert earlier.done.wait(5) and earlier.result["status"] == "ok" and not earlier.result["current"]
     assert workspace.resolve(None, "client") is workspace.resolve(None) is workspace.sessions["/later"]
-    assert workspace._selected_at[owner] == later.created
+    assert workspace._leases._selected_at[owner] == later.created
 
 
 @pytest.mark.parametrize("order", [(0, 1, 2), (1, 2, 0)])
@@ -386,7 +386,7 @@ def test_startup_waiters_respect_a_closed_lease_but_new_requests_can_select_agai
     with pytest.raises(MechaError, match="PROGRAM_NOT_OPEN"):
         workspace.select(None, owner, startup_only=True, startup_requested_at=waiting.created)
     workspace.release_client(owner.id)
-    assert owner not in workspace._startup_closed_at
+    assert owner not in workspace._leases._startup_closed_at
     replacement = workspace.client(owner.id)
     assert replacement is not owner
     binding = workspace.select(None, replacement, startup_only=True, startup_requested_at=waiting.created)
@@ -425,7 +425,7 @@ def test_open_accepted_before_another_but_dispatched_last_does_not_redirect_edit
     assert earlier.result["status"] == "ok" and not earlier.result["current"]
     assert workspace.resolve(None, "client") is workspace.resolve(None) is later
     workspace.release_client("client")
-    assert "client" not in workspace._selected_at
+    assert "client" not in workspace._leases._selected_at
 
 
 @pytest.mark.parametrize("cancel_first", [False, True])
@@ -456,7 +456,7 @@ def test_failed_later_request_cannot_suppress_the_last_success(workspace, backen
         later.cancel()
     assert later.done.wait(5) and later.result["status"] == "cancelled"
     assert workspace.resolve(None, "me").key == workspace.resolve(None).key == "/good"
-    assert workspace._selected_at == {None: good.created, "me": good.created}
+    assert workspace._leases._selected_at == {None: good.created, "me": good.created}
 
 
 def test_failed_startup_open_never_becomes_a_default(workspace, backend, monkeypatch):
@@ -506,7 +506,7 @@ def test_first_cancelled_open_drops_provisional_leases(workspace, backend, owner
     finally:
         job.cancel()
     assert job.done.wait(5) and job.result["status"] == "cancelled"
-    assert not workspace._leases and not workspace._preopened and not workspace._provisional
+    assert not workspace._leases.by_owner and not workspace._leases._preopened and not workspace._leases._provisional
     assert "/slow" not in workspace.sessions and backend.files["/slow"].closed
     assert workspace.list("caller")["programs"] == []
     with pytest.raises(MechaError, match="PROGRAM_NOT_OPEN"):
@@ -530,13 +530,13 @@ def test_cancelled_reopen_after_disconnect_rechecks_the_last_lease(workspace, ba
         job.cancel()
     assert job.done.wait(5) and job.result["status"] == "cancelled"
     workspace.release_client(second.id)
-    assert not workspace._provisional
+    assert not workspace._leases._provisional
     if state == "clean":
         session._thread.join(2)
         assert not session._thread.is_alive() and session.program.closed
-        assert not workspace._leases and session.key not in workspace.sessions
+        assert not workspace._leases.by_owner and session.key not in workspace.sessions
     elif state == "dirty":
-        assert not workspace._leases and session.program.changed
+        assert not workspace._leases.by_owner and session.program.changed
         assert acquire(workspace, session.key, "recovery") is session
     else:
         assert workspace.resolve(session.key, "third") is session
@@ -639,7 +639,7 @@ def test_departure_save_error_releases_owner_for_explicit_recovery(workspace, ba
     with monkeypatch.context() as patch:
         patch.setattr(backend, "save", refused)
         workspace.release_client(old.id)
-    assert old.retired and old not in workspace._leases and old not in session.namespaces
+    assert old.retired and old not in workspace._leases.by_owner and old not in session.namespaces
     assert program.changed and not program.closed
     new = workspace.client("connection")
     with pytest.raises(MechaError, match="PROGRAM_NOT_OPEN"):

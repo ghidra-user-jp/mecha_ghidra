@@ -26,7 +26,7 @@ from mecha_ghidra.gui.readiness import native_project_location
 from mecha_ghidra.gui.registry import ProjectRegistry
 from mecha_ghidra.gui.write import WriteBoundary, _SwingEdt
 from mecha_ghidra.runtime.backend import Backend, OpenSpec, ProgramHandle
-from mecha_ghidra.runtime.jobs import JobRegistry
+from mecha_ghidra.runtime.jobs import Job, JobRegistry
 from mecha_ghidra.runtime.session import ProgramSession, Workspace
 from mecha_ghidra.server.tools import build_tools
 from tests.fakes import FakeBackend, FakeMonitor
@@ -261,7 +261,10 @@ def test_local_file_matching_multiple_programs_requires_a_project_path(backend, 
     workspace = Workspace(backend, backend.settings, JobRegistry())
     session = ProgramSession(tab[0], backend, backend.settings, workspace)
     workspace.sessions[session.key] = session
-    workspace.current = session.key
+    opening = Job("open_program", session.key, owner=None)
+    with workspace._lock:
+        workspace._leases.begin_open(session.key, opening)
+        workspace._leases.complete_open(session.key, opening)
     try:
         for _ in range(2):
             opening = workspace.start_open(OpenSpec(str(binary)))
@@ -438,7 +441,10 @@ def test_last_tab_close_retires_the_consumer_and_reaps_the_worker_after_use(back
     workspace = Workspace(backend, backend.settings, JobRegistry())
     session = ProgramSession(handle, backend, backend.settings, workspace)
     workspace.sessions[session.key] = session
-    workspace._leases["viewer"] = {session.key: object()}
+    opening = Job("open_program", session.key, owner="viewer")
+    with workspace._lock:
+        workspace._leases.begin_open(session.key, opening)
+        workspace._leases.complete_open(session.key, opening)
     session.namespaces["viewer"] = {"saved": 42}
     disposed = threading.Event()
     monkeypatch.setattr(session.db, "dispose", disposed.set)

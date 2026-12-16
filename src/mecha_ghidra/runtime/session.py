@@ -16,9 +16,7 @@ import threading
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field
 from typing import Any, Callable
-from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from mecha_ghidra.config import Settings
 from mecha_ghidra.errors import (
@@ -27,7 +25,6 @@ from mecha_ghidra.errors import (
     OPEN_TRANSACTION,
     PROGRAM_NOT_OPEN,
     READ_ONLY,
-    STARTUP_PENDING,
     WRITE_SECTION,
     ExecutionInterrupted,
     MechaError,
@@ -45,11 +42,11 @@ from mecha_ghidra.runtime.backend import (
 from mecha_ghidra.runtime.executor import describe_exception, run_snippet
 from mecha_ghidra.runtime.interrupt import make_interrupter
 from mecha_ghidra.runtime.jobs import ClientLease, Job, JobRegistry
+from mecha_ghidra.runtime.leases import Owner, ProgramBinding, ProgramLeases
 from mecha_ghidra.runtime.serialize import is_formatting_error, unmanaged_generator_exit
 
 logger = logging.getLogger(__name__)
 _execution_thread = threading.local()
-Owner = str | ClientLease
 
 JAVA_INTERRUPT_GRACE_SECONDS = 2.0
 ABANDON_GRACE_SECONDS = 6.0
@@ -665,36 +662,6 @@ class ProgramsView(Mapping):
         return f"programs({', '.join(self)})"
 
 
-@dataclass(frozen=True, slots=True)
-class ProgramBinding:
-    """One acquisition of a program, including when another client keeps the session alive."""
-
-    session: ProgramSession
-    owner: Owner | None
-    token: object | None
-
-
-@dataclass(frozen=True, slots=True)
-class _PendingGrant:
-    job: Job
-    token: object = field(default_factory=object)
-
-
-@dataclass(eq=False, slots=True)
-class _Lease:
-    """Stable binding identity, with the last successful explicit open on this lease."""
-
-    grant: object | None = None
-    requested: float = -1.0
-    startup_default: bool = False
-
-
-@dataclass(slots=True)
-class _StartupProgram:
-    requested: float
-    declined: set[Owner] = field(default_factory=set)
-
-
 class Workspace:
     """The open programs, which one is current, and how they are opened and closed."""
 
@@ -703,128 +670,32 @@ class Workspace:
         self.settings = settings
         self.jobs = jobs
         self.sessions: dict[str, ProgramSession] = {}
-        self.current: str | None = None
-        self._clients: WeakValueDictionary[str, ClientLease] = WeakValueDictionary()
-        self._leases: dict[Owner, dict[str, _Lease]] = {}
-        self._preopened: dict[str, _StartupProgram] = {}
-        # An already waiting implicit execution must not follow the next
-        # startup default after a close, even if list_programs noticed it first.
-        self._startup_closed_at: WeakKeyDictionary[ClientLease, float] = WeakKeyDictionary()
+        self._leases = ProgramLeases(self.sessions)
         self.search: Callable[..., Any] = _search_unavailable
         self._lock = threading.RLock()
         self._opening: dict[OpenSpec, Job] = {}
-        # Admission precedes dispatch, JVM attachment and analysis. Each can
-        # reorder the calls. Newer successes can go straight to the end of the
-        # lease order, but older ones also matter when the current lease closes.
-        self._selected_at: dict[Owner | None, float] = {}
-        # New acquisitions are visible by name during analysis. Their token
-        # identifies just the grants to revoke if the open doesn't finish.
-        self._provisional: dict[str, _PendingGrant] = {}
         # Serialize project binding changes; analysis runs independently on each program worker.
         self._binding_lock = threading.RLock()
         self._stopping = False
 
     # ------------------------------------------------------------------ lookup
 
-    def client(self, lease_id: str) -> ClientLease:
-        """Keep reconnects in the same namespace until an explicit release."""
+    @property
+    def current(self) -> str | None:
         with self._lock:
-            client = self._clients.get(lease_id)
-            if client is None:
-                client = self._clients[lease_id] = ClientLease(lease_id)
-            return client
+            return self._leases.current
+
+    def client(self, lease_id: str) -> ClientLease:
+        with self._lock:
+            return self._leases.client(lease_id)
 
     def visible_keys(self, owner: Owner | None) -> list[str]:
         with self._lock:
-            if owner is None:
-                return list(self.sessions)
-            if owner in self._leases:
-                return list(self._leases[owner])
-            return [key for key, startup in self._preopened.items() if owner not in startup.declined]
-
-    def _initial_leases(self, owner: Owner) -> dict[str, _Lease]:
-        """Snapshot --open programs, including any still awaiting analysis. Caller holds _lock."""
-        held = {}
-        for key, startup in self._preopened.items():
-            if owner not in startup.declined and not self.sessions[key].closing:
-                pending = self._provisional.get(key)
-                held[key] = _Lease(pending.token if pending and pending.job.owner is None else None)
-        return held
-
-    def _offer_startup(self, key: str, grant: object | None = None) -> None:
-        """Make an arriving or restored --open visible without changing an existing default."""
-        startup = self._preopened[key]
-        for owner, held in self._leases.items():
-            if isinstance(owner, ClientLease) and owner.retired:
-                continue
-            if key not in held and owner not in startup.declined:
-                held[key] = _Lease(grant)
-
-    def _drop_owner(self, owner: Owner) -> None:
-        self._leases.pop(owner, None)
-        self._selected_at.pop(owner, None)
-
-    def _remove_lease(self, owner: Owner, key: str) -> None:
-        lease = self._leases[owner].pop(key, None)
-        if isinstance(owner, ClientLease) and lease and lease.startup_default:
-            self._startup_closed_at[owner] = time.monotonic()
+            return self._leases.visible_keys(owner)
 
     def _current_for(self, owner: Owner | None, *, remember: bool = False) -> str | None:
         with self._lock:
-            if owner is None:
-                return self.current
-            # Explicit requests take precedence once they have succeeded.
-            for key, lease in reversed(self._leases.get(owner, {}).items()):
-                if lease.requested >= 0:
-                    return key
-            return self._startup_default(owner, remember=remember)
-
-    def _startup_default(self, owner: Owner | None = None, *, remember: bool = False) -> str | None:
-        """Keep an established choice on its lease. Rank unused programs by request, not completion."""
-        held = self._leases.get(owner)
-        if held:
-            for key, lease in held.items():
-                if lease.startup_default:
-                    return key
-        for key, startup in reversed(self._preopened.items()):
-            if owner in startup.declined or (held is not None and key not in held):
-                continue
-            pending = self._provisional.get(key)
-            if not pending or pending.job.owner is not None:
-                if remember and held is not None:
-                    held[key].startup_default = True
-                return key
-        return None
-
-    def _reselect(self) -> None:
-        """Choose a successful acquisition, never a failed open or an unclaimed recovery session."""
-        self.current = self._startup_default()
-        latest = self._preopened[self.current].requested if self.current is not None else -1.0
-        for owner, held in self._leases.items():
-            key = self._current_for(owner)
-            if key is not None and held[key].requested > latest:
-                self.current, latest = key, held[key].requested
-        # A pending open can be newer than this fallback but older than the
-        # program just closed. Compare it with the remaining successes only.
-        if self.current is None:
-            self._selected_at.pop(None, None)
-        else:
-            self._selected_at[None] = latest
-
-    @staticmethod
-    def _require_active(owner: Owner | None) -> None:
-        if isinstance(owner, ClientLease) and owner.retired:
-            raise MechaError(PROGRAM_NOT_OPEN, "This client has released its programs. Open the program again.")
-
-    def _check_binding(self, binding: ProgramBinding) -> None:
-        """Caller holds _lock. A release and re-open must invalidate pending calls."""
-        session = binding.session
-        if self.sessions.get(session.key) is not session or (
-            binding.owner is not None and self._leases.get(binding.owner, {}).get(session.key) is not binding.token
-        ):
-            raise MechaError(PROGRAM_NOT_OPEN, "The program lease was closed while waiting.")
-        if session.closing:
-            raise MechaError(BUSY, f"{session.name} is closing")
+            return self._leases.current_for(owner, remember=remember)
 
     def submit_owned(
         self,
@@ -835,7 +706,7 @@ class Workspace:
         deadline: float | None = None,
     ) -> bool:
         with self._lock:
-            self._check_binding(binding)
+            self._leases.check_binding(binding)
             return binding.session.submit(job, run, wait=0, deadline=deadline)
 
     def release_client(self, owner: str) -> None:
@@ -846,15 +717,7 @@ class Workspace:
         client's binding and variables: it stays for the next client.
         """
         with self._lock:
-            # Disconnect *before* waiting for outstanding work. A subsequent
-            # request naming the same ID gets a distinct namespace and tokens.
-            client = self._clients.pop(owner, None)
-            if client is not None:
-                client.retired = True
-                self._startup_closed_at.pop(client, None)
-            departed: Owner = client or owner
-            for startup in self._preopened.values():
-                startup.declined.discard(departed)
+            departed = self._leases.disconnect(owner)
         pending = [job for job in self.jobs.running() if job.owner == departed]
 
         def release() -> None:
@@ -864,16 +727,8 @@ class Workspace:
             # references until both workspace locks have been released.
             retired = []
             with self._lock:
-                bindings = []
-                for key, token in list(self._leases.get(departed, {}).items()):
-                    session = self.sessions[key]
-                    if key in self._preopened:
-                        self._leases[departed].pop(key)
-                        retired.append(session.namespaces.pop(departed, None))
-                    else:
-                        bindings.append(ProgramBinding(session, departed, token))
-                if not self._leases.get(departed):
-                    self._drop_owner(departed)
+                startup, bindings = self._leases.detach_client(departed)
+                retired.extend(session.namespaces.pop(departed, None) for session in startup)
             for binding in bindings:
                 with self._binding_lock:
                     key = binding.session.key
@@ -881,7 +736,7 @@ class Workspace:
                         with self._lock:
                             # While a co-owner is acquiring the Program, leave
                             # the final release to the worker settling that grant.
-                            if key in self._provisional:
+                            if self._leases.pending_job(key) is not None:
                                 self._drop_disconnected_binding(binding, retired)
                                 continue
                         self._close_binding(binding, None, None, retired)
@@ -900,15 +755,8 @@ class Workspace:
 
     def _drop_disconnected_binding(self, binding: ProgramBinding, retired: list) -> None:
         """Caller holds _lock. Keep namespace finalizers out of the critical section."""
-        key, owner = binding.session.key, binding.owner
-        held = self._leases.get(owner)
-        if held and held.get(key) is binding.token:
-            del held[key]
-            if not held:
-                self._drop_owner(owner)
-            retired.append(binding.session.namespaces.pop(owner, None))
-            if self.current == key:
-                self._reselect()
+        if self._leases.drop_disconnected(binding):
+            retired.append(binding.session.namespaces.pop(binding.owner, None))
 
     def select(
         self,
@@ -924,74 +772,19 @@ class Workspace:
         session under this same lock before it can start saving or discarding.
         """
         with self._lock:
-            self._require_active(owner)
-            if (
-                startup_only
-                and program is None
-                and isinstance(owner, ClientLease)
-                and startup_requested_at is not None
-                and self._startup_closed_at.get(owner, -1) >= startup_requested_at
-            ):
-                raise MechaError(
-                    PROGRAM_NOT_OPEN,
-                    "The startup program selected while waiting was closed.",
-                    hint="Check list_programs and specify the intended program explicitly.",
-                )
-            sessions = {key: self.sessions[key] for key in self.visible_keys(owner)}
-            if not sessions:
-                raise MechaError(
-                    PROGRAM_NOT_OPEN,
-                    "no program is open",
-                    hint="Call open_program(path) first; list_programs shows the project's files.",
-                )
-            if program is None:
-                current = self._startup_default(owner) if startup_only else self._current_for(owner)
-                if current not in sessions:
-                    raise MechaError(
-                        PROGRAM_NOT_OPEN,
-                        "no program has finished opening",
-                        hint="Wait for open_program to succeed, or open the desired program again.",
-                    )
-                session = sessions[current]
-            else:
-                # Resolve against all visible programs first. Filtering by startup
-                # before matching could redirect an ambiguous name to just one file.
-                session = sessions.get(program) or self._match(program, sessions)
-                # A second --open may still be resolving a path or an import
-                # alias. Full paths and known ambiguities need no further lookup.
-                if (
-                    "/" not in program
-                    and "\\" not in program
-                    and any(not job.done.is_set() for job in self._opening.values())
-                ):
-                    raise MechaError(
-                        STARTUP_PENDING,
-                        "Startup program names are still being resolved.",
-                        hint="Specify the full project path or wait for startup to finish.",
-                    )
-                if startup_only:
-                    startup = self._preopened.get(session.key)
-                    if startup is None or owner in startup.declined:
-                        raise MechaError(PROGRAM_NOT_OPEN, f"{session.key} was not opened at startup")
-            if session.closing:
-                raise MechaError(BUSY, f"{session.name} is closing")
-            if owner is not None and owner not in self._leases:
-                self._leases[owner] = self._initial_leases(owner)
-            token = self._leases[owner][session.key] if owner is not None else None
-            if token is not None:
-                if program is None and (startup_only or token.requested < 0):
-                    # Other calls waiting for startup must use this same lease,
-                    # even when a manual open has since selected a different file.
-                    token.startup_default = True
-                elif program is not None:
-                    self._current_for(owner, remember=True)
-            return ProgramBinding(session, owner, token)
+            return self._leases.select(
+                program,
+                owner,
+                opening=self._opening.values(),
+                startup_only=startup_only,
+                startup_requested_at=startup_requested_at,
+            )
 
     def validate(self, binding: ProgramBinding) -> None:
         """Confirm that the selected object and lease still exist, even if its path was reused."""
         session = binding.session
         with self._lock:
-            self._check_binding(binding)
+            self._leases.check_binding(binding)
         if not session.handle.is_open(self.backend):
             self._forget(session)
             raise MechaError(
@@ -1000,51 +793,18 @@ class Workspace:
                 hint="Call open_program to open it again.",
             )
         with self._lock:
-            self._check_binding(binding)
+            self._leases.check_binding(binding)
 
     def resolve(self, program: str | None, owner: Owner | None = None) -> ProgramSession:
         binding = self.select(program, owner)
         self.validate(binding)
         return binding.session
 
-    @staticmethod
-    def _match(program: str, sessions: dict[str, ProgramSession]) -> ProgramSession:
-        wanted = program.strip()
-        if "/" in wanted or "\\" in wanted:
-            exact = sessions.get("/" + wanted.replace("\\", "/").lstrip("/"))
-            if exact is not None:
-                return exact
-        else:
-            matches = [s for s in sessions.values() if s.name == wanted]
-            if not matches:
-                matches = [s for s in sessions.values() if s.name.casefold() == wanted.casefold()]
-            if len(matches) == 1:
-                return matches[0]
-            if len(matches) > 1:
-                raise MechaError(
-                    "AMBIGUOUS_PROGRAM",
-                    f"Multiple open programs match {program!r}.",
-                    hint="Specify the full project path.",
-                    details={"candidates": sorted(session.key for session in matches)},
-                )
-        raise MechaError(
-            PROGRAM_NOT_OPEN,
-            f"no open program matches {program!r}",
-            hint="Open programs: " + ", ".join(sessions) + ". Use open_program for anything else.",
-        )
-
     def _forget(self, session: ProgramSession) -> None:
         with self._lock:
             if self.sessions.get(session.key) is session:
                 del self.sessions[session.key]
-                self._preopened.pop(session.key, None)
-                self._provisional.pop(session.key, None)
-                for owner, held in list(self._leases.items()):
-                    self._remove_lease(owner, session.key)
-                    if not held:
-                        self._drop_owner(owner)
-                if self.current == session.key:
-                    self._reselect()
+                self._leases.forget(session.key)
             if not session.closed:
                 session.closed = True
                 session._queue.put(None)
@@ -1110,7 +870,7 @@ class Workspace:
                 key = target.key if isinstance(target, LocatedProgram) else None
                 check_cancelled()
                 with self._lock:
-                    pending = self._provisional.get(key) if key else None
+                    pending = self._leases.pending_job(key) if key else None
                 if pending is None:
                     self._bind(spec, target, job, monitor, phase)
                     return
@@ -1126,7 +886,7 @@ class Workspace:
             # Two --open paths can name one program. Keep the project free
             # while its first analysis completes, then resolve the alias again.
             phase("waiting")
-            while not pending.job.done.wait(0.05):
+            while not pending.done.wait(0.05):
                 check_cancelled()
 
     def _bind(self, spec: OpenSpec, target: OpenTarget, job: Job, monitor: Any, phase: Callable[[str], None]) -> None:
@@ -1165,24 +925,13 @@ class Workspace:
                     raise MechaError(PROGRAM_NOT_OPEN, f"{session.name} closed while opening")
                 if not already_open and registered is not None:
                     raise MechaError(BUSY, f"{session.name} was opened concurrently. Retry open_program.")
-                self._require_active(job.owner)
+                self._leases.require_active(job.owner)
                 job.check_commit_allowed()
                 submitted = session.submit(
                     job, lambda active: self._finish_open(session, spec, already_open, active), wait=0
                 )
                 self.sessions[session.key] = session
-                if job.owner is not None:
-                    held = self._leases.get(job.owner)
-                    if held is None:
-                        held = self._initial_leases(job.owner)
-                    if session.key not in held:
-                        grant = self._provisional[session.key] = _PendingGrant(job)
-                        held = {session.key: _Lease(grant.token), **held}
-                    self._leases[job.owner] = held
-                elif session.key not in self._preopened:
-                    grant = self._provisional[session.key] = _PendingGrant(job)
-                    self._preopened[session.key] = _StartupProgram(job.created)
-                    self._offer_startup(session.key, grant.token)
+                self._leases.begin_open(session.key, job)
         except BaseException:
             if not already_open and not session.closed:
                 session.close(save=False, wait=2.0)
@@ -1211,32 +960,12 @@ class Workspace:
             self._complete_open(session, job, card)
             job.finish(card)
 
-    def _revoke_grant(self, key: str, pending: _PendingGrant) -> None:
-        """Caller holds _lock. Only remove leases issued for this failed attempt."""
-        if self._provisional.get(key) is not pending:
-            return
-        del self._provisional[key]
-        if pending.job.owner is None:
-            self._preopened.pop(key, None)
-        for owner, held in list(self._leases.items()):
-            if key in held and held[key].grant is pending.token:
-                del held[key]
-                if not held:
-                    self._drop_owner(owner)
-
     def _retire_failed_open(self, session: ProgramSession, job: Job) -> None:
         """A previously held Program can also lose its last owner during analysis."""
         key = session.key
         with self._lock:
-            pending = self._provisional.get(key)
-            if not pending or pending.job is not job:
-                return
-            if (
-                session.current_job is not job
-                or (job.owner is not None and key in self._preopened)
-                or any(key in held and held[key].grant is not pending.token for held in self._leases.values())
-            ):
-                self._revoke_grant(key, pending)
+            pending = self._leases.fail_open(session, job)
+            if pending is None:
                 return
         # Keep the provisional grant during I/O so no one can take the
         # unclaimed session before the worker releases it.
@@ -1249,7 +978,7 @@ class Workspace:
             logger.warning("Could not release %s after a failed open", session.key, exc_info=True)
         finally:
             with self._lock:
-                self._revoke_grant(key, pending)
+                self._leases.revoke_grant(key, pending)
 
     def _complete_open(self, session: ProgramSession, job: Job, result: dict[str, Any]) -> None:
         """The most recently requested successful open determines the next implicit target."""
@@ -1266,30 +995,7 @@ class Workspace:
                     error={"type": PROGRAM_NOT_OPEN, "message": f"{key} closed while opening"},
                 )
                 return
-            pending = self._provisional.get(key)
-            if pending and pending.job is job:
-                del self._provisional[key]
-                if job.owner is not None and key in self._preopened:
-                    self._preopened[key].declined.discard(job.owner)
-            if job.owner is None:
-                # A full project path and a short name can resolve to one program.
-                # Rank by the latest successful request, even for a late first thread.
-                startup = self._preopened[key]
-                startup.requested = max(startup.requested, job.created)
-                self._preopened = dict(sorted(self._preopened.items(), key=lambda item: item[1].requested))
-            if self.current is None or job.created >= self._selected_at.get(None, -1):
-                self.current = key
-                self._selected_at[None] = job.created
-            if job.owner is not None:
-                held = self._leases.get(job.owner)
-                if held and key in held and job.created >= held[key].requested:
-                    held[key].requested = job.created
-                    if job.created >= self._selected_at.get(job.owner, -1):
-                        held[key] = held.pop(key)
-                        self._selected_at[job.owner] = job.created
-                    else:
-                        self._leases[job.owner] = dict(sorted(held.items(), key=lambda item: item[1].requested))
-            result["current"] = self._current_for(job.owner) == key
+            result["current"] = self._leases.complete_open(key, job)
 
     def _finish_open(self, session: ProgramSession, spec: OpenSpec, already_open: bool, job: Job) -> dict[str, Any]:
         """Runs on the session thread, so calls for the program wait for the analysis."""
@@ -1429,10 +1135,8 @@ class Workspace:
         finally:
             with self._lock:
                 session = binding.session
-                if session.closing and self.sessions.get(session.key) is session and session.key in self._preopened:
-                    # A failed last close left this program open. Clients that
-                    # joined during the save had to skip it in _initial_leases.
-                    self._offer_startup(session.key)
+                if session.closing and self.sessions.get(session.key) is session:
+                    self._leases.restore_startup(session.key)
                 session.closing = False
 
     def _close(
@@ -1452,15 +1156,14 @@ class Workspace:
             save if save is not None else (self.settings.autosave and not self.settings.read_only)
         )
         with self._lock:
-            if session.key in self._provisional:
+            if self._leases.pending_job(session.key) is not None:
                 # A provisional co-owner can disappear on cancellation. Never
                 # claim a release or discard until the actual holders are known.
                 raise MechaError(BUSY, f"{session.name} is still opening. Retry close_program after it finishes.")
-            shared = owner is not None and any(
-                session.key in held for other, held in self._leases.items() if other != owner
-            )
+            shared = self._leases.shared(session.key, owner)
             session.closing = not shared
         if shared:
+            assert owner is not None
             # Another lease holds the program too, so it stays open; this one is released.  The other
             # holder may be a client that left without closing (over HTTP nothing tells), so the
             # changes are saved here as a close saves them, not left for a last close that may never
@@ -1488,16 +1191,8 @@ class Workspace:
                     running = (session._borrower or session).current_job
                     if running and running.owner == owner and not running.done.is_set():
                         raise MechaError(BUSY, f"{session.name} still has work on this lease")
-                    held = self._leases.get(owner)
-                    if not held or session.key not in held or self.sessions.get(session.key) is not session:
-                        raise MechaError(PROGRAM_NOT_OPEN, f"{session.name} was closed")
-                    self._remove_lease(owner, session.key)
-                    if session.key in self._preopened and not (isinstance(owner, ClientLease) and owner.retired):
-                        self._preopened[session.key].declined.add(owner)
+                    current = self._leases.release(session, owner)
                     retired.append(session.namespaces.pop(owner, None))
-                    current = self._current_for(owner, remember=True)
-                    if not held:
-                        self._drop_owner(owner)
                 released: dict[str, Any] = {
                     "status": "ok",
                     "closed": session.key,
@@ -1547,12 +1242,6 @@ class Workspace:
             with self._lock:
                 self.sessions.clear()
                 self._leases.clear()
-                self._clients.clear()
-                self._preopened.clear()
-                self._startup_closed_at.clear()
-                self._provisional.clear()
-                self._selected_at.clear()
-                self.current = None
 
 
 def _search_unavailable(*_args: Any, **_kwargs: Any) -> Any:

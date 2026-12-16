@@ -18,7 +18,6 @@ import contextlib
 import logging
 from collections.abc import Iterator
 from dataclasses import replace
-from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
@@ -49,18 +48,16 @@ from mecha_ghidra.runtime.backend import (
     monitor_check,
     undo_steps,
 )
-from mecha_ghidra.runtime.paths import file_sha256, project_files_in, resolve_import_path
+from mecha_ghidra.runtime.paths import file_sha256, resolve_import_path
+from mecha_ghidra.runtime.project import PROGRAM_CONTENT_TYPE, ProjectLookup, list_project_files, shared_state
 from mecha_ghidra.runtime.serialize import format_address
 
 T = TypeVar("T")
 logger = logging.getLogger(__name__)
 
-MAX_PROJECT_FILES = 500
-MAX_IMPORT_MATCHES = 10
 # Keys DefaultProjectManager rewrites whenever a project is opened.
 _PROJECT_PREFERENCES = ("LastOpenedProject", "RecentProjects", "ViewedProjects", "ServerInfo")
 MAX_CARD_ENTRY_POINTS = 8
-PROGRAM_CONTENT_TYPE = "Program"
 RAW_BASE = "Mecha Raw Image Base"
 RAW_ENTRY = "Mecha Raw Entry Point"
 
@@ -83,23 +80,6 @@ def open_domain_program(domain_file: Any, consumer: Any, monitor: Any) -> tuple[
             raise MechaError("VERSION_UNAVAILABLE", "The repository did not supply a version to open.")
         return domain_file.getReadOnlyDomainObject(consumer, version, monitor), version
     return domain_file.getDomainObject(consumer, True, False, monitor), None
-
-
-def shared_state(domain_file: Any, *, view_version: int | None = None) -> dict[str, Any] | None:
-    """Version-control facts of a project file, or None when it is not under version control."""
-    if domain_file is None or not domain_file.isVersioned():
-        return None
-    checked_out = bool(domain_file.isCheckedOut())
-    state: dict[str, Any] = {
-        "versioned": True,
-        "checked_out": checked_out,
-        "version": int(domain_file.getVersion()) if checked_out or view_version is None else view_version,
-        "latest_version": int(domain_file.getLatestVersion()),
-    }
-    if state["checked_out"]:
-        state["exclusive"] = bool(domain_file.isCheckedOutExclusive())
-        state["modified_since_checkout"] = bool(domain_file.modifiedSinceCheckout())
-    return state
 
 
 def describe_program(handle: ProgramHandle) -> dict[str, Any]:
@@ -305,6 +285,80 @@ def split_project_location(location: Path, name: str) -> tuple[Path, str]:
     return location, name
 
 
+class _ImportOptions:
+    """Match project metadata once the loader name has been resolved for an open request."""
+
+    def __init__(self, spec: OpenSpec):
+        self.spec = spec
+        self.has_layout = spec.image_base is not None or spec.entry_point is not None
+        self.layout = RawLayout(spec.image_base or 0, spec.entry_point)
+        loader_format = None
+        if spec.loader:
+            from ghidra.app.util.opinion import LoaderService
+
+            loader_format = next(
+                (
+                    str(loader.getName())
+                    for loader in LoaderService.getAllLoaders()
+                    if str(loader.getClass().getSimpleName()) == spec.loader
+                ),
+                None,
+            )
+            if loader_format is None:
+                raise MechaError("IMPORT_FAILED", f"unknown loader {spec.loader!r}")
+        self.loader_format = loader_format
+
+    def _matches(self, metadata: Any, *, file_import: bool = False) -> bool:
+        spec = self.spec
+        # Restoring a GZF preserves the embedded executable format and layout.
+        packed = metadata.get(GZF_SHA256) is not None
+        if self.loader_format:
+            if packed and spec.loader != "GzfLoader":
+                return False
+            if not packed and str(metadata.get("Executable Format")) != self.loader_format:
+                return False
+        if self.has_layout or (file_import and not packed):
+            if metadata.get(RAW_ENTRY) != (hex(spec.entry_point) if spec.entry_point is not None else None):
+                return False
+            raw = str(metadata.get("Executable Format")) == "Raw Binary"
+            if not raw and self.has_layout:
+                return False
+            recorded_base = metadata.get(RAW_BASE)
+            if raw and recorded_base is None:
+                # A default BinaryLoader import has no layout options. Only treat
+                # such an image as based at zero when its mapping starts there.
+                minimum = str(metadata.get("Minimum Address")).rsplit(":", 1)[-1].removeprefix("0x")
+                if not minimum or minimum.strip("0"):
+                    return False
+            if str(recorded_base or "0x0") != hex(spec.image_base or 0):
+                return False
+        return (not spec.language or str(metadata.get("Language ID")).split(" ", 1)[0] == spec.language) and (
+            not spec.compiler or str(metadata.get("Compiler ID")) == spec.compiler
+        )
+
+    def project_path(self, item: Any) -> LocatedProgram:
+        spec = self.spec
+        target = LocatedProgram.capture(item)
+        if (spec.language or spec.compiler or spec.loader or self.has_layout) and not self._matches(item.getMetadata()):
+            raise MechaError(
+                "IMPORT_OPTIONS_MISMATCH",
+                f"{item.getPathname()} was imported with different options",
+                hint="Pass the original binary's filesystem path to import with these options.",
+            )
+        if self.has_layout:
+            return replace(target, layout=self.layout)
+        return target
+
+    def match_import(self, candidate: LocatedProgram, metadata: Any) -> LocatedProgram | None:
+        if not self._matches(metadata, file_import=True):
+            return None
+        if str(metadata.get("Executable Format")) == "Raw Binary" and (
+            self.has_layout or candidate.archive_sha256 is None
+        ):
+            return replace(candidate, layout=self.layout)
+        return candidate
+
+
 class HeadlessBackend:
     capabilities = Capabilities(import_files=True, analyze=True, save_on_close=True, gui=False)
 
@@ -396,114 +450,23 @@ class HeadlessBackend:
         return self.project.getProjectData()
 
     def project_files(self) -> list[dict[str, Any]]:
-        files = []
-        for domain_file in islice(project_files_in(self._project_data().getRootFolder()), MAX_PROJECT_FILES):
-            entry: dict[str, Any] = {"path": str(domain_file.getPathname()), "type": str(domain_file.getContentType())}
-            shared = shared_state(domain_file)
-            if shared is not None:
-                entry["shared"] = shared
-            files.append(entry)
-        return files
+        return list_project_files(self._project_data())
 
     def locate(self, spec: OpenSpec, *, check_cancelled: Callable[[], None] | None = None) -> OpenTarget:
         path = spec.path.strip()
         data = self._project_data()
-        loader_format = None
-        if spec.loader:
-            from ghidra.app.util.opinion import LoaderService
-
-            loader_format = next(
-                (
-                    str(loader.getName())
-                    for loader in LoaderService.getAllLoaders()
-                    if str(loader.getClass().getSimpleName()) == spec.loader
-                ),
-                None,
-            )
-            if loader_format is None:
-                raise MechaError("IMPORT_FAILED", f"unknown loader {spec.loader!r}")
-
-        has_layout = spec.image_base is not None or spec.entry_point is not None
-
-        def matches_options(metadata: Any, *, file_import: bool = False) -> bool:
-            # Restoring a GZF preserves the embedded executable format and layout.
-            packed = metadata.get(GZF_SHA256) is not None
-            if loader_format:
-                if packed and spec.loader != "GzfLoader":
-                    return False
-                if not packed and str(metadata.get("Executable Format")) != loader_format:
-                    return False
-            if has_layout or (file_import and not packed):
-                if metadata.get(RAW_ENTRY) != (hex(spec.entry_point) if spec.entry_point is not None else None):
-                    return False
-                raw = str(metadata.get("Executable Format")) == "Raw Binary"
-                if not raw and has_layout:
-                    return False
-                recorded_base = metadata.get(RAW_BASE)
-                if raw and recorded_base is None:
-                    # A default BinaryLoader import has no layout options. Only treat
-                    # such an image as based at zero when its mapping starts there.
-                    minimum = str(metadata.get("Minimum Address")).rsplit(":", 1)[-1].removeprefix("0x")
-                    if not minimum or minimum.strip("0"):
-                        return False
-                if str(recorded_base or "0x0") != hex(spec.image_base or 0):
-                    return False
-            return (not spec.language or str(metadata.get("Language ID")).split(" ", 1)[0] == spec.language) and (
-                not spec.compiler or str(metadata.get("Compiler ID")) == spec.compiler
-            )
-
-        layout = RawLayout(spec.image_base or 0, spec.entry_point)
-
-        def project_path(item: Any) -> LocatedProgram:
-            target = LocatedProgram.capture(item)
-            if (spec.language or spec.compiler or spec.loader or has_layout) and not matches_options(
-                item.getMetadata()
-            ):
-                raise MechaError(
-                    "IMPORT_OPTIONS_MISMATCH",
-                    f"{item.getPathname()} was imported with different options",
-                    hint="Pass the original binary's filesystem path to import with these options.",
-                )
-            if has_layout:
-                return replace(target, layout=layout)
-            return target
-
-        local = Path(path).expanduser()
-        project_name = path.replace("\\", "/")
-        if path.startswith("/") or ("/" in project_name and not local.exists()):
-            existing = data.getFile("/" + project_name.lstrip("/"))
-            if existing is not None:
-                return project_path(existing)
-        candidates = project_files_in(data.getRootFolder(), check_cancelled=check_cancelled)
-        if not local.exists() and "/" not in path and "\\" not in path:
-            named = [item for item in candidates if str(item.getName()) == path]
+        options = _ImportOptions(spec)
+        lookup = ProjectLookup(data, path, check_cancelled)
+        existing = lookup.by_path()
+        if existing is not None:
+            return options.project_path(existing)
+        if not lookup.local.exists():
+            named = lookup.by_name()
             if len(named) == 1:
-                return project_path(named[0])
+                return options.project_path(named[0])
         source = resolve_import_path(path, self.settings.import_roots)
         digest = file_sha256(source, check_cancelled=check_cancelled)
-        matches = []
-        for item in candidates:
-            if str(item.getContentType()) != PROGRAM_CONTENT_TYPE:
-                continue
-            target = LocatedProgram.capture(item)
-            metadata = item.getMetadata()
-            candidate = target.match_source(metadata, digest)
-            if candidate is not None and matches_options(metadata, file_import=True):
-                if str(metadata.get("Executable Format")) == "Raw Binary" and (
-                    has_layout or candidate.archive_sha256 is None
-                ):
-                    candidate = replace(candidate, layout=layout)
-                matches.append(candidate)
-                if len(matches) == MAX_IMPORT_MATCHES:
-                    break
-        if len(matches) > 1:
-            raise MechaError(
-                "AMBIGUOUS_IMPORT",
-                "Multiple project programs match the file and import options.",
-                hint="Use open_program with the exact project path of the copy you want.",
-                details={"candidates": sorted(item.key for item in matches)},
-            )
-        return matches[0] if matches else ImportSource(source, digest)
+        return lookup.by_digest(digest, refine=options.match_import) or ImportSource(source, digest)
 
     def _other_architectures(self, path: Path, chosen: str) -> list[str]:
         """Preferred load specs the loader did not pick (the other slices of a universal binary)."""
