@@ -419,7 +419,11 @@ class Database:
         """Call sites of a function or import, or users of data. Each distinct target or data range is scanned once."""
         items, _single = as_list(refs)
         found: list[Xref] = []
-        seen: set[tuple[Any, Any]] = set()
+        seen = None
+        if len(items) > 1:
+            from ghidra.program.model.address import AddressSet
+
+            seen = AddressSet()
         for item in items:
             found.extend(references_to(self, item, seen=seen))
         return found

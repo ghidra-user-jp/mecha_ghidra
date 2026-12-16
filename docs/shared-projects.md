@@ -26,11 +26,11 @@ A server with a self-signed certificate is rejected by Ghidra 12.2. Pass the tru
 ## Working with versions
 
 ```python
-db.shared.status()                       # versioned, checked_out, version, latest_version, can_checkout, ...
-db.shared.checkout()                     # needed before edits can be saved
+db.shared.status()  # versioned, checked_out, version, latest_version, can_checkout, ...
+db.shared.checkout()  # needed before edits can be saved
 db.function("FUN_00401040").rename("create_main_window")
 db.save()
-db.shared.checkin("name the window setup")   # a new version; keeps the checkout
+db.shared.checkin("name the window setup")  # a new version; keeps the checkout
 ```
 
 | Method | Effect |

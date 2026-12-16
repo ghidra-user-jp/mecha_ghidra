@@ -124,8 +124,11 @@ Calls still running at the reply deadline (45 s by default) return `status: "run
 2. `execute` runs Python against it. The `db` API is listed in the tool's description.
 
    ```python
-   {name: sorted({x.function for x in db.xrefs_to(name) if x.function})
-    for name in ["CreateFileW", "WriteFile", "connect"] if name in [s.name for s in db.imports()]}
+   {
+       name: sorted({x.function for x in db.xrefs_to(name) if x.function})
+       for name in ["CreateFileW", "WriteFile", "connect"]
+       if name in [s.name for s in db.imports()]
+   }
    ```
 
 3. `search` answers "how do I…" with the matching `db` method, a recipe, or the Ghidra class.
@@ -138,9 +141,9 @@ Accessing another program through `programs[name]` reserves it until this snippe
 
 **Result.** The last expression supplies the value. If there is no final expression, the server uses the variable `result`. The server releases this reserved name at the end of each call. Use another variable to keep the value. The `stdout` field contains printed output. Models become JSON objects, Ghidra objects become short summaries, and unknown types become tagged strings. Lone surrogates appear as escapes such as `\udcff`.
 
-**References.** Most model addresses are integers in Python and hex strings in results. Addresses in multiple memory spaces retain their qualifiers, such as `CODE:0020` and `EXTMEM:0020`. Pass these strings directly to methods such as `db.address`. Use functions, symbols and cross-references (`Xref`) with their original program’s `db`. Another program rejects them with `PROGRAM_MISMATCH`. A raw reference whose owner cannot be checked raises `BAD_REFERENCE`. Pass the `Xref` model or specify the address explicitly with `xref.raw.getFromAddress()` or `xref.raw.getToAddress()`. To rename a secondary label, pass its unique name or its `Symbol` to `db.rename`. When a name matches more than one label or function, `AMBIGUOUS_SYMBOL` lists up to six candidates in `details.candidates`. Pass a fully qualified name, a `Symbol` or an address. A valid address with a space qualifier or a `0x` prefix takes priority over a name. A deleted or replaced symbol, function or defined string (`String`) raises `STALE_REFERENCE`. Look it up again after changing types or using Undo. The name in a prototype passed to `function.set_signature` applies even to a previously renamed function.
+**References.** Most model addresses are integers in Python and hex strings in results. Addresses in multiple memory spaces retain their qualifiers, such as `CODE:0020` and `EXTMEM:0020`. Pass these strings directly to methods such as `db.address`. Use functions, symbols and cross-references (`Xref`) with their original program’s `db`. Another program rejects them with `PROGRAM_MISMATCH`. A raw reference whose owner cannot be checked raises `BAD_REFERENCE`. Pass the `Xref` model or specify the address explicitly with `xref.raw.getFromAddress()` or `xref.raw.getToAddress()`. To rename a secondary label, pass its unique name or its `Symbol` to `db.rename`. When a name matches more than one label or function, `AMBIGUOUS_SYMBOL` lists up to six candidates in `details.candidates`. Pass a fully qualified name, a `Symbol` or an address. A valid address with a space qualifier or a `0x` prefix takes priority over a name. A reference to a deleted or replaced symbol, function, defined string (`String`), data item (`Data`) or instruction (`Instruction`) raises `STALE_REFERENCE`. Look it up again after changing types or using Undo. The name in a prototype passed to `function.set_signature` applies even to a previously renamed function.
 
-`db.read_int` reports `MEMORY_UNREADABLE` if it cannot read the full width. Use `db.bytes` for a partial read. `db.disassemble` returns an empty list for a nonpositive count. With no count, it returns the whole function at an entry point and up to 32 instructions elsewhere. `db.xrefs_from` keeps the exact offset within data and uses the start of the instruction for a location inside an instruction. An explicitly associated symbol takes priority over the primary symbol in `Xref.target`. The labels in `db.callgraph` distinguish duplicate function names with `name@address`.
+`db.read_int` reports `MEMORY_UNREADABLE` if it cannot read the full width. Use `db.bytes` for a partial read. `db.disassemble` returns an empty list for a nonpositive count. With no count, it returns the whole function at an entry point and up to 32 instructions elsewhere. `db.xrefs_to` counts each reference once when the requested data ranges overlap, including a structure and its string fields. Separate operands remain distinct. `db.xrefs_from` keeps the exact offset within data and uses the start of the instruction for a location inside an instruction. An explicitly associated symbol takes priority over the primary symbol in `Xref.target`. The labels in `db.callgraph` distinguish duplicate function names with `name@address`.
 
 **Size.** When the result exceeds `max_output_chars` (default 24,000 characters), the server displays a prefix of a list or part of a dictionary. The list of omitted keys also has a size limit. You can slice or filter the original list or dictionary in `_` on the next call.
 
@@ -164,7 +167,9 @@ If two dictionary keys have the same JSON name, the server returns `RESULT_KEY_C
 
 For overlapping `open_program` requests, the last successful request in acceptance order selects that client’s default. Closing the default selects the most recent successful request among the remaining programs in the same order. Failed and cancelled opens leave the default unchanged. Finishing analysis of another `--open` program also preserves a default already in use.
 
-An `execute` waiting for startup can only use a program opened by `--open`. When several requests from one client omit the target, they keep the startup program selected by the first request. For startup programs the client has yet to use, the order of the `--open` arguments determines priority regardless of when analysis finishes. If different paths identify the same program, the last successful request for it determines its position.
+An `execute` waiting for startup can only use a program opened by `--open`. When several requests from one client omit the target, they keep the startup program selected by the first request. For startup programs the client has yet to use, the order of the `--open` arguments determines priority regardless of when analysis finishes. For repeated paths and aliases of the same program, the last successful request determines its position. If `list_programs` shows a `current` program while startup is still in progress, the same client keeps that choice when other programs finish opening. Listing alone acquires no lease on a program.
+
+A failed listing or a reply with `current: null` leaves the default unchanged. During startup the server remembers up to 128 choices for clients that have only requested a listing. At capacity, new clients see `current: null`. Specify the full project path for edits or list the programs again after startup.
 
 If the program is busy and cannot run the requested analysis with `analyze=true`, retry once the current call finishes.
 
@@ -174,7 +179,7 @@ If the source changes between lookup and loading, a new import returns `PROGRAM_
 
 Another client can open the same program to see the same Ghidra edits. Each client keeps its own variables and previous result. Closing releases the caller’s binding. A headless close saves the changes first (not with `save=false`, nor on a server started with `--no-autosave`), also while another client has the same program open. If a call of that other client is running, the close does not wait for it: the result’s `note` says the changes are still unsaved, and an explicit `save=true` answers `BUSY` instead. With `save=false`, unsaved changes can remain after the last client releases the program if another Ghidra consumer holds it open. Check `note` and `unsaved`.
 
-Over HTTP the server tells clients apart by the `mecha_lease` cookie. A client that keeps no cookies, as Claude Code and Codex do not, passes the `lease_id` returned by `open_program` with every later call. The result of an `open_program` or `execute` call that came without one carries the `lease_id` to pass and a `lease_note` saying so. A call that leaves it out sees no open program: the hint of `PROGRAM_NOT_OPEN` and the `lease_note` of `list_programs` point back to `lease_id`. Preserve the ID to resume the same HTTP analysis after a reconnect. Treat lease and operation IDs as private.
+Over HTTP the server identifies clients by the `mecha_lease` cookie. If your client does not keep cookies, pass the first `lease_id` you receive with every later call. When you supply neither a cookie nor an ID, `open_program`, `execute` and any `list_programs` reply showing a current program return a `lease_id` and a `lease_note`. Omitting the ID starts a new client that may have a different startup default. Preserve the ID to resume the same HTTP analysis after a reconnect. Treat lease and operation IDs as private.
 
 An HTTP server cannot see a client leave. A lease and its variables stay until `close_program`, so close the programs when done. The GUI’s stdio relay is the exception: it gives its lease back when its client ends.
 
@@ -197,6 +202,10 @@ When a call edits other programs through `programs`, `peer_unsaved` reports thei
 For raw files, supply the language and `loader="BinaryLoader"`. Optional `image_base` and `entry_point` take absolute addresses as integers or `0x` strings. Both are applied before analysis. The entry point must be in the loaded image. A default raw image mapped at zero can also be opened with `image_base=0`. Different layouts of the same input produce separate project programs.
 
 Moving the image or removing its entry point after import can cause `IMPORT_OPTIONS_MISMATCH` when you try to reuse it with the original options. To inspect the current mapping, open the full project path without `image_base` or `entry_point`. If the configured entry point is still an external entry point, `entry_point` shows its current address.
+
+A GZF archive preserves the language and compiler of its program. If you supply a different `language` or `compiler`, the server returns `IMPORT_OPTIONS_MISMATCH` before saving a new copy. For an archived raw image, `image_base` alone moves the recorded entry point with the image. `entry_point` alone keeps the archived base. Repeat the same options to reuse that copy.
+
+Restoring a GZF preserves any gap between the image base and the first memory block. If the server cannot verify the layout options of an older copy, it creates a new copy from the archive. To continue working with previous edits, open the existing copy by its full project path.
 
 `db.types.get` and `db.types.apply` distinguish `Demo` from `Demo.conflict`. For a missing type, `get` returns `None` and `apply` returns `TYPE_NOT_FOUND` without changing existing data. If several categories contain the same name, choose a full path from `error.details.candidates` in the `AMBIGUOUS_TYPE` response.
 

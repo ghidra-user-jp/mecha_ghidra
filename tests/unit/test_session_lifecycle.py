@@ -344,6 +344,72 @@ def test_request_order_precedes_attaching_the_open_thread(workspace, backend, mo
     assert workspace._leases._selected_at[owner] == later.created
 
 
+def test_coalesced_startup_keeps_the_last_request_order(workspace, backend, monkeypatch):
+    entered, resume = threading.Event(), threading.Event()
+
+    def delay_first(name):
+        if name == "mecha-open" and not entered.is_set():
+            entered.set()
+            assert resume.wait(5)
+
+    monkeypatch.setattr(backend, "attach_thread", delay_first)
+    first = workspace.start_open(OpenSpec("/a"))
+    try:
+        assert entered.wait(5)
+        assert open_program(workspace, "/b").result["status"] == "ok"
+        assert workspace.resolve(None, "early").key == "/b"
+        assert workspace.start_open(OpenSpec("/a")) is first
+    finally:
+        resume.set()
+    assert first.done.wait(5) and first.result["current"]
+    assert workspace.resolve(None, "new") is workspace.resolve(None) is workspace.sessions["/a"]
+    assert workspace.resolve(None, "early").key == "/b"
+
+
+def test_listing_during_startup_alias_is_non_owning_and_expires_on_release(workspace, backend, monkeypatch):
+    for path in ("/a", "/b"):
+        assert open_program(workspace, path, analyze=False).result["status"] == "ok"
+    entered, resume = threading.Event(), threading.Event()
+    analyze = backend.analyze
+
+    def slow(handle, monitor):
+        entered.set()
+        assert resume.wait(5)
+        return analyze(handle, monitor)
+
+    monkeypatch.setattr(backend, "analyze", slow)
+    alias = workspace.start_open(OpenSpec("a"))
+    try:
+        assert entered.wait(5) and wait_until(lambda: not workspace._opening)
+        for client in ("reading", "gone"):
+            assert workspace.list(workspace.client(client))["current"] == "/b"
+        workspace.release_client("gone")
+        assert not workspace._leases.by_owner
+    finally:
+        resume.set()
+    assert alias.done.wait(5) and alias.result["status"] == "ok"
+    assert workspace.list(workspace.client("reading"))["current"] == "/b"
+    assert workspace.list(workspace.client("gone"))["current"] == "/a"
+    assert "released" not in workspace.close("/b", False, "closer")
+    assert not workspace._leases._listed_defaults
+
+
+def test_full_path_and_current_do_not_enumerate_existing_leases(workspace, monkeypatch):
+    a = acquire(workspace, "/a")
+    b = acquire(workspace, "/b")
+
+    def unexpected(owner):
+        pytest.fail(f"enumerated {owner}'s leases")
+
+    monkeypatch.setattr(workspace._leases, "visible_keys", unexpected)
+    assert workspace.resolve("/a", "me") is a
+    assert workspace.resolve(None, "me") is b
+    assert workspace.resolve(None) is b
+    assert workspace.resolve("/b") is b
+    with pytest.raises(MechaError, match="PROGRAM_NOT_OPEN"):
+        workspace.select("/a", "me", startup_only=True)
+
+
 @pytest.mark.parametrize("order", [(0, 1, 2), (1, 2, 0)])
 def test_last_successful_startup_alias_selects_the_default_for_new_clients(workspace, order):
     paths = ("/review.bin", "/second.bin", "review.bin")

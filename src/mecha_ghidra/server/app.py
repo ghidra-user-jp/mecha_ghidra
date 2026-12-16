@@ -592,13 +592,19 @@ class MechaServer:
         owner = self._owner(_context, _arguments)
 
         with anyio.move_on_after(self._remaining(started)) as lookup:
-            listing = await _run_with_slot(self._listing_slots, lambda: self.workspace.list(owner))
-        if lookup.cancel_called or listing is None:
+            finish = await _run_with_slot(self._listing_slots, lambda: self.workspace.prepare_list(owner))
+        if lookup.cancel_called or finish is None or self._remaining(started) == 0:
             return _busy("The program list is not available yet. Try again.")
         running = [job.summary() for job in self.jobs.running() if job.owner == owner]
+        listing = finish()
         if running:
             listing["jobs"] = running
-        if not listing["programs"] and self.workspace.sessions and self._named_no_lease(_arguments):
+        if listing["programs"] and listing["current"] is None:
+            listing["hint"] = "No default is shown. Specify the full project path or retry after startup."
+        if listing["current"] is not None and self._named_no_lease(_arguments):
+            listing["lease_id"] = owner.id
+            listing["lease_note"] = _KEEP_LEASE_NOTE
+        elif not listing["programs"] and self.workspace.sessions and self._named_no_lease(_arguments):
             listing["lease_note"] = (
                 "This call named no lease, so no open program is listed. "
                 "Pass lease_id set to the value open_program returned."

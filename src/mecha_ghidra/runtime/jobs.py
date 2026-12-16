@@ -114,6 +114,8 @@ class Job:
         self.result: dict[str, Any] | None = None
         self.phase: str | None = None
         self.created = time.monotonic()
+        # Identical startup requests can share work without sharing their rank.
+        self.last_requested = self.created
         self.finished: float | None = None
         self.done = _JobEvent()
         self.reply_ready = _JobEvent()

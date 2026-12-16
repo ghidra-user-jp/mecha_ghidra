@@ -21,7 +21,7 @@ Creating and administering a database is done with Ghidra's own `bsim` tool (`su
 ## Use
 
 ```python
-db.bsim.status()     # reachable, database, description, executables, signature settings
+db.bsim.status()  # reachable, database, description, executables, signature settings
 db.bsim.query("FUN_00401040", similarity=0.7, max_matches=5)
 db.bsim.query([f for f in db.functions if f.size >= 64][:200])
 ```

@@ -52,17 +52,16 @@ def _resolve_target(program: Any, ref: Any) -> tuple[Any | None, Any, tuple[Any,
     return None, address, None
 
 
-def references_to(db: Any, ref: Any, *, seen: set[tuple[Any, Any]] | None = None) -> list[Xref]:
+def references_to(db: Any, ref: Any, *, seen: Any | None = None) -> list[Xref]:
     """Every reference to ``ref``; for a function, through its thunks and import pointer."""
     context = db._context
     context.check_cancelled()
     program = context.program
     function, address, bounds = _resolve_target(program, ref)
-    if seen is not None:
-        key = bounds or (address, address)
-        if key in seen:
+    if seen is not None and bounds is None:
+        if seen.contains(address):
             return []
-        seen.add(key)
+        seen.add(address)
 
     manager = program.getReferenceManager()
     if function is None:
@@ -71,7 +70,16 @@ def references_to(db: Any, ref: Any, *, seen: set[tuple[Any, Any]] | None = None
         if bounds is not None:
             from ghidra.program.model.address import AddressSet
 
-            destinations = manager.getReferenceDestinationIterator(AddressSet(*bounds), True)
+            # A component can overlap its parent. Subtract the ranges we
+            # already scanned instead of remembering every destination.
+            if seen is not None and seen.contains(*bounds):
+                return []
+            remaining = AddressSet(*bounds)
+            if seen is not None:
+                if seen.intersects(*bounds):
+                    remaining = remaining.subtract(seen)
+                seen.add(*bounds)
+            destinations = manager.getReferenceDestinationIterator(remaining, True)
         direct: list[Xref] = []
         for destination in destinations:
             context.check_cancelled()

@@ -33,6 +33,86 @@ def probe(ghidra, tmp_path):
         ghidra.workspace.close(session.key, False)
 
 
+def test_replaced_data_and_instructions_reject_edits_even_at_the_same_address(probe):
+    result = probe("""
+        first = db.types.apply(48, "uint")
+        db.types.apply(48, "char[4]")
+        db.types.apply(64, "uint")
+        second = db.data_at(64)
+        db.undo()
+        db.types.apply(64, "byte")
+        db.functions.create(0, "old")
+        ins = db.disassemble(0)[0]
+        db.undo()
+        db.types.apply(0, "byte")
+        [(error(lambda: db.set_comment(ref, "wrong")), db.comments(model.address))
+         for model in (first, second, ins) for ref in (model, model.raw)]
+    """)
+    assert result == [["STALE_REFERENCE", {}]] * 6
+
+
+def test_raw_components_follow_the_root_and_reject_a_replaced_parent(probe):
+    result = probe(r"""
+        db.patch_bytes(64, b"Firsttt\0Secondd\0")
+        db.types.parse_c("struct row { char name[8]; };")
+        data = db.types.apply(64, "row[2]")
+        member = data.raw.getComponent(1).getComponent(0)
+        string = db.strings("Secondd")[0].raw
+        db.write("move", lambda: program.setImageBase(db.address(16), True))
+        db.set_comment(member, "moved")
+        moved = [db.comments(i) for i in (72, 88)]
+        db.types.apply(80, "char[16]")
+        before = db.comments(88)
+        errors = [(error(lambda: db.address(ref)), error(lambda: db.set_comment(ref, "wrong")))
+                  for ref in (member, string)]
+        (moved, errors, db.comments(88) == before)
+    """)
+    assert result == [[{}, {"eol": "moved"}], [["STALE_REFERENCE"] * 2] * 2, True]
+
+
+def test_data_and_instruction_revalidate_after_rebase_and_while_waiting(probe):
+    result = probe("""
+        from unittest.mock import patch
+        db.functions.create(0, "first")
+        ins = db.disassemble(0)[0]
+        data = db.types.apply(64, "uint")
+        db.write("move", lambda: program.setImageBase(db.address(16), True))
+        db.set_comment(ins, "function")
+        db.set_comment(data, "data")
+        moved = [db.comments(i) for i in (16, 80)]
+        write = db._context.write
+        def delayed(description, fn, *, kind):
+            with patch.object(db._context, "write", write):
+                db.types.apply(80, "byte")
+            return write(description, fn, kind=kind)
+        with patch.object(db._context, "write", delayed):
+            reason = error(lambda: db.set_comment(data, "wrong"))
+        (moved, reason, db.comments(80).get("eol"))
+    """)
+    assert result[:2] == [[{"eol": "function"}, {"eol": "data"}], "STALE_REFERENCE"]
+    assert result[2] != "wrong"
+
+
+def test_function_miss_suggests_once_and_find_only_validates_matches(probe):
+    result = probe("""
+        from unittest.mock import patch
+        from mecha_ghidra.api import functions, refs
+        for i in range(4):
+            db.functions.create(i, "sample_%d" % i)
+        with patch.object(refs, "suggest_symbols", wraps=refs.suggest_symbols) as suggest:
+            try:
+                db.function("sample_")
+            except MechaError as exc:
+                miss = (exc.code, "sample_0" in exc.hint, suggest.call_count)
+        with patch.object(functions, "checked_raw", wraps=functions.checked_raw) as validate:
+            matches = db.functions.find("SAMPLE_[23]", limit=1)
+            checks = validate.call_count
+        matches[0].rename("renamed")
+        (miss, checks, [f.name for f in matches], [f.address for f in db.functions.find("sample")])
+    """)
+    assert result == [["FUNCTION_NOT_FOUND", True, 1], 1, ["renamed"], [0, 1, 3]]
+
+
 def test_undo_before_symbol_id_reuse_cannot_redirect_an_edit(probe):
     result = probe("""
         db.rename(133, "before")
@@ -350,6 +430,23 @@ def test_string_references_use_the_component_bounds_inside_a_structure(probe):
         [(s.address, [x.to_address for x in s.xrefs], [x.to_address for x in db.xrefs_to(s)]) for s in texts]
     """)
     assert result == [[16, [17], [17]], [24, [], []]]
+
+
+def test_overlapping_data_and_string_targets_keep_each_operand_once(probe):
+    result = probe(r"""
+        def prepare():
+            db.patch_bytes(16, b"Firsttt\0Secondd\0")
+            db.types.parse_c("struct pair { char a[8]; char b[8]; };")
+            db.types.apply(16, "pair")
+            for source, dest, operand in ((70, 17, 0), (70, 17, 1), (71, 25, 0)):
+                manager.addMemoryReference(db.address(source), db.address(dest), RefType.DATA, SourceType.USER_DEFINED, operand)
+        db.write("references", prepare)
+        a, b = db.strings()
+        def refs(items):
+            return sorted((x.from_address, x.to_address, x.raw.getOperandIndex()) for x in db.xrefs_to(items))
+        [refs(items) for items in ([16, a, b], [a, 16], [b, a, 16], [b, 16, a])]
+    """)
+    assert result == [[[70, 17, 0], [70, 17, 1], [71, 25, 0]]] * 4
 
 
 def test_function_and_string_references_agree_on_the_referenced_component(probe):

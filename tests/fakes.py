@@ -130,7 +130,7 @@ class FakeBackend:
     def unsaved(self, handle: ProgramHandle) -> bool:
         return handle.program.changed
 
-    def describe(self, handle: ProgramHandle) -> dict[str, Any]:
+    def describe(self, handle: ProgramHandle, *, summary: bool = False) -> dict[str, Any]:
         return {
             "format": "Fake",
             "language": "fake:LE:32:default",

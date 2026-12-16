@@ -76,6 +76,102 @@ async def test_execute_waiting_for_startup_never_follows_a_manual_open(monkeypat
         server.shutdown()
 
 
+@pytest.mark.parametrize("outcome", ["ok", "busy", "error"])
+async def test_only_successful_listings_preserve_their_target_without_claiming_programs(monkeypatch, outcome):
+    server = make_app(reply_deadline=0.25 if outcome == "busy" else 5)
+    workspace = server.workspace
+    entered, resume = threading.Event(), threading.Event()
+    reading, finish = threading.Event(), threading.Event()
+    analyze = server.backend.analyze
+    project_files = server.backend.project_files
+
+    def read_files():
+        reading.set()
+        if outcome == "busy":
+            assert finish.wait(5)
+        if outcome == "error":
+            raise OSError("listing failed")
+        return project_files()
+
+    def slow(handle, monitor):
+        entered.set()
+        assert resume.wait(5)
+        return analyze(handle, monitor)
+
+    try:
+        first = workspace.start_open(OpenSpec("/a", analyze=False))
+        assert await anyio.to_thread.run_sync(first.done.wait, 2)
+        monkeypatch.setattr(server.backend, "analyze", slow)
+        second = workspace.start_open(OpenSpec("/b"))
+        async with Client(server.server) as client:
+            assert await anyio.to_thread.run_sync(entered.wait, 2)
+            with monkeypatch.context() as patch:
+                patch.setattr(server.backend, "project_files", read_files)
+                listing = structured(await client.call_tool("list_programs", {}))
+                assert reading.is_set() and listing["status"] == outcome
+                assert listing.get("current") == ("/a" if outcome == "ok" else None)
+            finish.set()
+            assert not workspace._leases.by_owner
+            resume.set()
+            assert await anyio.to_thread.run_sync(second.done.wait, 2)
+            assert workspace.list("new")["current"] == "/b"
+            result = await client.call_tool("execute", {"code": "db.write('marker', lambda: None)"})
+            expected = "/a" if outcome == "ok" else "/b"
+            assert structured(result)["program"] == expected
+            assert [key for key, f in server.backend.files.items() if f.changed] == [expected]
+            assert structured(await client.call_tool("list_programs", {}))["current"] == expected
+    finally:
+        finish.set()
+        resume.set()
+        server.shutdown()
+
+
+async def test_listing_cannot_remember_a_program_missing_from_its_snapshot(monkeypatch):
+    server = make_app()
+    workspace = server.workspace
+    entered, resume = threading.Event(), threading.Event()
+    describe, analyze = server.backend.describe, server.backend.analyze
+
+    def slow_description(handle, **kwargs):
+        if handle.key == "/a":
+            entered.set()
+            assert resume.wait(5)
+        return describe(handle, **kwargs)
+
+    analyzing, complete = threading.Event(), threading.Event()
+
+    def slow_analysis(handle, monitor):
+        analyzing.set()
+        assert complete.wait(5)
+        return analyze(handle, monitor)
+
+    try:
+        assert workspace.start_open(OpenSpec("/a", analyze=False)).done.wait(2)
+        monkeypatch.setattr(server.backend, "describe", slow_description)
+        monkeypatch.setattr(server.backend, "analyze", slow_analysis)
+        async with Client(server.server) as client:
+
+            async def interleave():
+                assert await anyio.to_thread.run_sync(entered.wait, 2)
+                assert workspace.start_open(OpenSpec("/b", analyze=False)).done.wait(2)
+                last = workspace.start_open(OpenSpec("/c"))
+                assert await anyio.to_thread.run_sync(analyzing.wait, 2)
+                resume.set()
+                assert await anyio.to_thread.run_sync(last.done.wait, 5)
+
+            async with anyio.create_task_group() as group:
+                group.start_soon(interleave)
+                listing = structured(await client.call_tool("list_programs", {}))
+                complete.set()
+            assert listing["current"] is None and [p["program"] for p in listing["programs"]] == ["/a"]
+            result = await client.call_tool("execute", {"code": "db.write('marker', lambda: None)"})
+            assert structured(result)["program"] == "/c"
+    finally:
+        resume.set()
+        complete.set()
+        server.shutdown()
+
+
 @pytest.mark.parametrize("invalidate", [None, "closed", "listed", "released"])
 async def test_implicit_startup_waiters_share_the_first_selected_program(monkeypatch, invalidate):
     server = make_app()

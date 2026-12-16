@@ -21,7 +21,7 @@ uv run mecha_ghidra --bsim-url file:/data/bsim/corpus          # ローカルの
 ## 使い方
 
 ```python
-db.bsim.status()     # reachable、database、description、executables、シグネチャの設定
+db.bsim.status()  # reachable、database、description、executables、シグネチャの設定
 db.bsim.query("FUN_00401040", similarity=0.7, max_matches=5)
 db.bsim.query([f for f in db.functions if f.size >= 64][:200])
 ```

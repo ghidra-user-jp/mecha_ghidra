@@ -559,14 +559,14 @@ async def test_timed_out_listings_bound_the_number_of_blocked_readers(monkeypatc
     server = make_app(reply_deadline=0.08)
     resume = threading.Event()
     readers = []
-    listing = server.workspace.list
+    listing = server.workspace.prepare_list
 
     def slow(owner):
         readers.append(owner)
         resume.wait(5)
         return listing(owner)
 
-    monkeypatch.setattr(server.workspace, "list", slow)
+    monkeypatch.setattr(server.workspace, "prepare_list", slow)
     try:
         async with Client(server.server) as client:
             with anyio.fail_after(2):

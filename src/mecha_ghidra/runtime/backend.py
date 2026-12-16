@@ -87,6 +87,8 @@ class RawLayout:
 
     image_base: int
     entry_point: int | None
+    # A packed database may have an intentional gap before its first block.
+    sparse_start: str | None = None
 
     def current_entry(self, program: Any) -> Any:
         if self.entry_point is None:
@@ -99,7 +101,13 @@ class RawLayout:
         base = program.getImageBase()
         offset = int(base.getOffset()) & ((1 << 64) - 1)
         # Moving just the first block leaves the image base unchanged.
-        if offset != self.image_base or not program.getMemory().contains(base):
+        if offset != self.image_base:
+            return False
+        memory = program.getMemory()
+        if self.sparse_start is not None:
+            if str(memory.getMinAddress()) != self.sparse_start:
+                return False
+        elif not memory.contains(base):
             return False
         return self.entry_point is None or self.current_entry(program) is not None
 
@@ -170,6 +178,7 @@ class ImportSource:
 
     path: Path
     sha256: str
+    packed: bool = False
 
 
 OpenTarget = LocatedProgram | ImportSource
@@ -248,11 +257,11 @@ class ProgramHandle:
         with self._view_lock:
             return self._unsaved_before_release is not None or backend.is_open(self)
 
-    def describe(self, backend: Backend) -> dict[str, Any]:
+    def describe(self, backend: Backend, *, summary: bool = False) -> dict[str, Any]:
         if backend.capabilities.gui:
-            return backend.describe(self)
+            return backend.describe(self, summary=summary)
         with self._view_lock:
-            return {} if self._unsaved_before_release is not None else backend.describe(self)
+            return {} if self._unsaved_before_release is not None else backend.describe(self, summary=summary)
 
     def unsaved(self, backend: Backend) -> bool:
         if backend.capabilities.gui:
@@ -363,8 +372,8 @@ class Backend(Protocol):
 
     def unsaved(self, handle: ProgramHandle) -> bool: ...
 
-    def describe(self, handle: ProgramHandle) -> dict[str, Any]:
-        """The program card: format, language, counts, analysed flag."""
+    def describe(self, handle: ProgramHandle, *, summary: bool = False) -> dict[str, Any]:
+        """Return the program card or just the fields used by list_programs."""
 
     def status(self) -> dict[str, Any]:
         """Backend-wide facts for ``list_programs``: project, shared-project and BSim state."""

@@ -106,6 +106,181 @@ def test_changed_program_hash_after_open_releases_the_consumer(raw, tmp_path, mo
     assert key not in workspace.sessions and captured[0].isClosed()
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"language": "x86:LE:64:default"},
+        {"loader": "GzfLoader", "language": "x86:LE:64:default"},
+        {"language": "x86:LE:32:default", "compiler": "gcc"},
+        {"compiler": "gcc"},
+    ],
+)
+def test_packed_import_rejects_ignored_options_before_save(raw, tmp_path, options):
+    from ghidra.util.task import TaskMonitor
+    from java.io import File
+
+    archive = tmp_path / "mismatch.gzf"
+    raw.program.saveToPackedFile(File(str(archive)), TaskMonitor.DUMMY)
+    workspace = raw.workspace
+    before = raw.backend.project_files()
+    for _ in range(2):
+        job = workspace.start_open(OpenSpec(str(archive), analyze=False, **options))
+        assert job.done.wait(30) and job.result["status"] == "error", job.result
+        assert job.result["error"]["type"] == "IMPORT_OPTIONS_MISMATCH", job.result
+        assert workspace.current == raw.key and raw.backend.project_files() == before
+
+
+def test_explicit_raw_copy_does_not_override_archive_detection(raw, tmp_path):
+    from ghidra.util.task import TaskMonitor
+    from java.io import File
+
+    archive = tmp_path / "raw-and-packed.gzf"
+    raw.program.saveToPackedFile(File(str(archive)), TaskMonitor.DUMMY)
+    workspace = raw.workspace
+    binary = open_session(workspace, archive, loader="BinaryLoader", language="x86:LE:32:default")
+    try:
+        restored = open_session(workspace, archive, compiler="windows")
+        try:
+            assert restored.key != binary.key
+            assert restored.program.getExecutableSHA256() == raw.program.getExecutableSHA256()
+            assert open_session(workspace, archive) is restored
+        finally:
+            workspace.close(restored.key, False)
+    finally:
+        workspace.close(binary.key, False)
+
+
+def test_packed_raw_partial_layout_uses_the_actual_base_and_entry(ghidra, tmp_path):
+    from ghidra.util.task import TaskMonitor
+    from java.io import File
+
+    workspace = ghidra.workspace
+    source = tmp_path / "packed-layout.bin"
+    source.write_bytes(bytes(128) + b"packed layout")
+    archive = tmp_path / "layout.gzf"
+    original = open_session(
+        workspace, source, language="x86:LE:32:default", loader="BinaryLoader", image_base=0x1000, entry_point=0x1008
+    )
+    try:
+        original.program.saveToPackedFile(File(str(archive)), TaskMonitor.DUMMY)
+    finally:
+        workspace.close(original.key, False)
+    cases = [
+        ({"image_base": 0x2000}, "0x2000", "0x2008"),
+        ({"entry_point": 0x1010}, "0x1000", "0x1010"),
+        ({"image_base": 0x2000, "entry_point": 0x2010}, "0x2000", "0x2010"),
+        ({}, "0x1000", "0x1008"),
+    ]
+    keys = []
+    for _ in range(2):
+        for index, (opts, base, entry) in enumerate(cases):
+            session = open_session(workspace, archive, **opts)
+            try:
+                card = workspace.card(session)
+                assert (card["image_base"], card.get("entry_point")) == (base, entry)
+                if index == len(keys):
+                    assert session.key not in keys
+                    keys.append(session.key)
+                else:
+                    assert session.key == keys[index] and not session.handle.imported
+                assert open_session(workspace, session.key, **opts) is session
+            finally:
+                workspace.close(session.key, False)
+
+
+def test_legacy_archive_layout_is_not_a_wildcard(raw, tmp_path):
+    from ghidra.util.task import TaskMonitor
+    from java.io import File
+
+    workspace = raw.workspace
+    archive = tmp_path / "legacy.gzf"
+    raw.program.saveToPackedFile(File(str(archive)), TaskMonitor.DUMMY)
+    legacy = open_session(workspace, archive, image_base=0x10, entry_point=0x20)
+    try:
+        execute(
+            legacy,
+            """
+            db.write("legacy copy", lambda: program.getOptions(program.PROGRAM_INFO).removeOption("Mecha GZF Layout"))
+            db.set_comment(0x20, "saved on legacy copy")
+        """,
+        )
+    finally:
+        workspace.close(legacy.key, True)
+    for options in ({}, {"image_base": 0x10}, {"entry_point": 0x20}):
+        session = open_session(workspace, archive, **options)
+        try:
+            assert session.key != legacy.key
+            card = workspace.card(session)
+            assert card["image_base"] == hex(options.get("image_base", 0))
+            assert card.get("entry_point") == ("0x20" if options.get("entry_point") else None)
+            assert open_session(workspace, archive, **options) is session
+        finally:
+            workspace.close(session.key, False)
+    reopened = open_session(workspace, legacy.key)
+    try:
+        assert execute(reopened, "db.comments(0x20)") == {"eol": "saved on legacy copy"}
+    finally:
+        workspace.close(reopened.key, False)
+
+
+def test_sparse_archive_layout_is_checked_on_import_and_reuse(raw, tmp_path):
+    from ghidra.util.task import TaskMonitor
+    from java.io import File
+
+    workspace = raw.workspace
+    execute(
+        raw,
+        """
+        memory = program.getMemory()
+        block = memory.getBlock(program.getImageBase())
+        db.write("move block", lambda: memory.moveBlock(block, db.address(0x1000), monitor))
+    """,
+    )
+    archive = tmp_path / "sparse.gzf"
+    raw.program.saveToPackedFile(File(str(archive)), TaskMonitor.DUMMY)
+    before = raw.backend.project_files()
+    failed = workspace.start_open(OpenSpec(str(archive), analyze=False, entry_point=8))
+    assert failed.done.wait(30) and failed.result["status"] == "error"
+    assert raw.backend.project_files() == before
+    for options in ({"entry_point": 0x1008}, {"image_base": 0x2000}):
+        first = open_session(workspace, archive, **options)
+        workspace.close(first.key, False)
+        again = open_session(workspace, archive, **options)
+        try:
+            assert again.key == first.key and not again.handle.imported
+            assert again.program.getMinAddress().getOffset() == options.get("image_base", 0) + 0x1000
+            assert open_session(workspace, again.key, **options) is again
+            execute(
+                again,
+                """
+                memory = program.getMemory()
+                block = memory.getBlock(program.getMinAddress())
+                db.write("move again", lambda: memory.moveBlock(block, db.address(0x5000), monitor))
+            """,
+            )
+            changed = workspace.start_open(OpenSpec(str(archive), analyze=False, **options))
+            assert changed.done.wait(30) and changed.result["error"]["type"] == "IMPORT_OPTIONS_MISMATCH"
+        finally:
+            workspace.close(again.key, False)
+    assert len(raw.backend.project_files()) == len(before) + 2
+
+
+def test_program_list_skips_entry_points_but_preserves_summary(raw):
+    from unittest.mock import Mock
+
+    program = raw.program
+    raw.handle.program = Mock(wraps=program)
+    try:
+        rows = raw.workspace.list()["programs"]
+        row = next(row for row in rows if row["program"] == raw.key)
+        raw.handle.program.getSymbolTable.assert_not_called()
+    finally:
+        raw.handle.program = program
+    card = raw.workspace.card(raw)
+    for field in ("format", "language", "function_count", "analyzed", "unsaved"):
+        assert row[field] == card[field]
+
+
 def test_packed_program_keeps_the_original_executable_digest(raw, tmp_path):
     from ghidra.util.task import TaskMonitor
     from java.io import File

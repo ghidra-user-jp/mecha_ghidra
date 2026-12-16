@@ -26,11 +26,11 @@ Ghidra 12.2は、自己署名証明書のサーバーを拒否します。信頼
 ## 版の操作
 
 ```python
-db.shared.status()                       # versioned、checked_out、version、latest_version、can_checkout など
-db.shared.checkout()                     # 編集を保存するにはチェックアウトが必要
+db.shared.status()  # versioned、checked_out、version、latest_version、can_checkout など
+db.shared.checkout()  # 編集を保存するにはチェックアウトが必要
 db.function("FUN_00401040").rename("create_main_window")
 db.save()
-db.shared.checkin("name the window setup")   # 新しい版になる。チェックアウトは維持する
+db.shared.checkin("name the window setup")  # 新しい版になる。チェックアウトは維持する
 ```
 
 | メソッド | 効果 |

@@ -825,8 +825,8 @@ class GuiBackend:
     def unsaved(self, handle: ProgramHandle) -> bool:
         return bool(handle.program.isChanged())
 
-    def describe(self, handle: ProgramHandle) -> dict[str, Any]:
-        return describe_program(handle)
+    def describe(self, handle: ProgramHandle, *, summary: bool = False) -> dict[str, Any]:
+        return describe_program(handle, summary=summary)
 
     def status(self) -> dict[str, Any]:
         status: dict[str, Any] = {"backend": "gui", "project": str(self.project_dir / self.project_name)}

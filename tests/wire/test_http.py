@@ -149,6 +149,37 @@ async def call_without_cookies(url: str, name: str, arguments: dict) -> dict:
     return httpx2.Response(200, text=body).json()["result"]["structuredContent"]
 
 
+async def test_startup_listings_are_bounded_and_keep_the_first_http_choice(http_server, monkeypatch):
+    server = SERVERS[http_server]
+    workspace = server.workspace
+    entered, resume = threading.Event(), threading.Event()
+    analyze = server.backend.analyze
+
+    def slow(handle, monitor):
+        entered.set()
+        assert resume.wait(10)
+        return analyze(handle, monitor)
+
+    monkeypatch.setattr("mecha_ghidra.runtime.leases.MAX_LISTED_DEFAULTS", 2)
+    try:
+        assert workspace.start_open(OpenSpec("/a", analyze=False)).done.wait(2)
+        monkeypatch.setattr(server.backend, "analyze", slow)
+        last = workspace.start_open(OpenSpec("/b"))
+        assert entered.wait(2)
+        first, second, overflow = [await call_without_cookies(http_server, "list_programs", {}) for _ in range(3)]
+        assert first["current"] == second["current"] == "/a"
+        assert first["lease_id"] != second["lease_id"]
+        assert overflow["current"] is None and not any(row["current"] for row in overflow["programs"])
+        assert len(workspace._leases._listed_defaults) == 2 and not workspace._leases.by_owner
+        resume.set()
+        assert last.done.wait(2)
+        kept = await call_without_cookies(http_server, "execute", {"code": "1", "lease_id": first["lease_id"]})
+        assert kept["program"] == "/a" and len(workspace._leases._listed_defaults) == 1
+        assert (await call_without_cookies(http_server, "list_programs", {}))["current"] == "/b"
+    finally:
+        resume.set()
+
+
 async def test_a_client_without_cookies_is_told_to_pass_its_lease(http_server):
     opened = await call_without_cookies(http_server, "open_program", {"path": "/bin/sample.exe"})
     assert opened["status"] == "ok" and "lease_id" in opened["lease_note"], "say so when the lease is handed out"

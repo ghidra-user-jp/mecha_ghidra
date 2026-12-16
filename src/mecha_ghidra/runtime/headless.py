@@ -60,6 +60,8 @@ _PROJECT_PREFERENCES = ("LastOpenedProject", "RecentProjects", "ViewedProjects",
 MAX_CARD_ENTRY_POINTS = 8
 RAW_BASE = "Mecha Raw Image Base"
 RAW_ENTRY = "Mecha Raw Entry Point"
+GZF_LAYOUT = "Mecha GZF Layout"
+GZF_SPARSE_START = "Mecha GZF First Block"
 
 
 # --------------------------------------------------------------------------- program helpers (shared with the GUI backend)
@@ -82,18 +84,38 @@ def open_domain_program(domain_file: Any, consumer: Any, monitor: Any) -> tuple[
     return domain_file.getDomainObject(consumer, True, False, monitor), None
 
 
-def describe_program(handle: ProgramHandle) -> dict[str, Any]:
+def _current_entry(program: Any) -> Any:
+    options = program.getOptions(program.PROGRAM_INFO)
+    if options.contains(RAW_ENTRY):
+        try:
+            layout = RawLayout(
+                int(str(options.getString(RAW_BASE, "0")), 16), int(str(options.getString(RAW_ENTRY, "")), 16)
+            )
+            return layout.current_entry(program)
+        except (ValueError, OverflowError):
+            logger.debug("Ignoring invalid raw layout metadata for %s", program.getName())
+    return None
+
+
+def describe_program(handle: ProgramHandle, *, summary: bool = False) -> dict[str, Any]:
     program = handle.program
     card: dict[str, Any] = {
         "format": str(program.getExecutableFormat()),
         "language": str(program.getLanguageID()),
-        "compiler": str(program.getCompilerSpec().getCompilerSpecID()),
-        "image_base": format_address(program.getImageBase()),
-        "address_range": [format_address(program.getMinAddress()), format_address(program.getMaxAddress())],
         "function_count": count_functions(program),
         "analyzed": program_is_analyzed(program),
         "unsaved": bool(program.isChanged()),
     }
+    shared = shared_state(handle.domain_file, view_version=handle.view_version)
+    if shared is not None:
+        card["shared"] = shared
+    if summary:
+        return card
+    card.update(
+        compiler=str(program.getCompilerSpec().getCompilerSpecID()),
+        image_base=format_address(program.getImageBase()),
+        address_range=[format_address(program.getMinAddress()), format_address(program.getMaxAddress())],
+    )
     sha256 = program.getExecutableSHA256()
     if sha256 is not None:
         card["sha256"] = str(sha256)
@@ -107,20 +129,9 @@ def describe_program(handle: ProgramHandle) -> dict[str, Any]:
             break
     if entries:
         card["entry_points"] = entries
-    entry = program.getOptions(program.PROGRAM_INFO)
-    if entry.contains(RAW_ENTRY):
-        try:
-            layout = RawLayout(
-                int(str(entry.getString(RAW_BASE, "0")), 16), int(str(entry.getString(RAW_ENTRY, "")), 16)
-            )
-            address = layout.current_entry(program)
-            if address is not None:
-                card["entry_point"] = format_address(address)
-        except (ValueError, OverflowError):
-            logger.debug("Ignoring invalid raw layout metadata for %s", handle.key)
-    shared = shared_state(handle.domain_file, view_version=handle.view_version)
-    if shared is not None:
-        card["shared"] = shared
+    address = _current_entry(program)
+    if address is not None:
+        card["entry_point"] = format_address(address)
     return card
 
 
@@ -285,13 +296,48 @@ def split_project_location(location: Path, name: str) -> tuple[Path, str]:
     return location, name
 
 
+def _archive_layout(spec: OpenSpec) -> str:
+    """Match explicit overrides independently of values inherited from the archive."""
+    return ",".join(hex(value) if value is not None else "inherit" for value in (spec.image_base, spec.entry_point))
+
+
+def _configure_layout(program: Any, spec: OpenSpec, *, packed: bool) -> RawLayout:
+    """Record the effective placement, including any entry Ghidra moved with the image."""
+    if spec.image_base is not None:
+        program.setImageBase(to_address(program, spec.image_base), True)
+    if spec.entry_point is not None:
+        address = to_address(program, spec.entry_point)
+        if not program.getMemory().contains(address):
+            raise MechaError("IMPORT_FAILED", "entry_point is outside the loaded raw image")
+        program.getSymbolTable().addExternalEntryPoint(address)
+    else:
+        address = _current_entry(program)
+    base = int(program.getImageBase().getOffset()) & ((1 << 64) - 1)
+    entry = None if address is None else int(address.getOffset()) & ((1 << 64) - 1)
+    options = program.getOptions(program.PROGRAM_INFO)
+    options.setString(RAW_BASE, hex(base))
+    if entry is not None:
+        options.setString(RAW_ENTRY, hex(entry))
+    elif options.contains(RAW_ENTRY):
+        options.removeOption(RAW_ENTRY)
+    sparse_start = None
+    if packed:
+        memory = program.getMemory()
+        minimum = memory.getMinAddress()
+        if minimum is not None and not memory.contains(program.getImageBase()):
+            sparse_start = str(minimum)
+            options.setString(GZF_SPARSE_START, sparse_start)
+        elif options.contains(GZF_SPARSE_START):
+            options.removeOption(GZF_SPARSE_START)
+    return RawLayout(base, entry, sparse_start)
+
+
 class _ImportOptions:
     """Match project metadata once the loader name has been resolved for an open request."""
 
     def __init__(self, spec: OpenSpec):
         self.spec = spec
         self.has_layout = spec.image_base is not None or spec.entry_point is not None
-        self.layout = RawLayout(spec.image_base or 0, spec.entry_point)
         loader_format = None
         if spec.loader:
             from ghidra.app.util.opinion import LoaderService
@@ -308,55 +354,67 @@ class _ImportOptions:
                 raise MechaError("IMPORT_FAILED", f"unknown loader {spec.loader!r}")
         self.loader_format = loader_format
 
-    def _matches(self, metadata: Any, *, file_import: bool = False) -> bool:
+    def _match(self, target: LocatedProgram, metadata: Any, *, file_import: bool) -> LocatedProgram | None:
         spec = self.spec
         # Restoring a GZF preserves the embedded executable format and layout.
         packed = metadata.get(GZF_SHA256) is not None
         if self.loader_format:
             if packed and spec.loader != "GzfLoader":
-                return False
+                return None
             if not packed and str(metadata.get("Executable Format")) != self.loader_format:
-                return False
-        if self.has_layout or (file_import and not packed):
-            if metadata.get(RAW_ENTRY) != (hex(spec.entry_point) if spec.entry_point is not None else None):
-                return False
-            raw = str(metadata.get("Executable Format")) == "Raw Binary"
-            if not raw and self.has_layout:
-                return False
-            recorded_base = metadata.get(RAW_BASE)
-            if raw and recorded_base is None:
-                # A default BinaryLoader import has no layout options. Only treat
-                # such an image as based at zero when its mapping starts there.
-                minimum = str(metadata.get("Minimum Address")).rsplit(":", 1)[-1].removeprefix("0x")
-                if not minimum or minimum.strip("0"):
-                    return False
-            if str(recorded_base or "0x0") != hex(spec.image_base or 0):
-                return False
-        return (not spec.language or str(metadata.get("Language ID")).split(" ", 1)[0] == spec.language) and (
-            not spec.compiler or str(metadata.get("Compiler ID")) == spec.compiler
-        )
+                return None
+        if spec.language and str(metadata.get("Language ID")).split(" ", 1)[0] != spec.language:
+            return None
+        if spec.compiler and str(metadata.get("Compiler ID")) != spec.compiler:
+            return None
+        if packed and file_import:
+            overrides = metadata.get(GZF_LAYOUT)
+            if overrides is None:
+                # Older copies recorded a raw base for any override. It cannot
+                # distinguish inherited values from explicit placement.
+                if self.has_layout or metadata.get(RAW_BASE) is not None:
+                    return None
+            elif overrides != _archive_layout(spec):
+                return None
+        if not self.has_layout and (packed or not file_import):
+            return target
+        if str(metadata.get("Executable Format")) != "Raw Binary":
+            return None if self.has_layout else target
+        recorded_base = metadata.get(RAW_BASE)
+        if recorded_base is None:
+            # Default BinaryLoader imports can lack recorded layout options.
+            minimum = str(metadata.get("Minimum Address")).rsplit(":", 1)[-1].removeprefix("0x")
+            if not minimum or minimum.strip("0"):
+                return None
+        recorded_entry = metadata.get(RAW_ENTRY)
+        try:
+            base = int(str(recorded_base or "0x0"), 16)
+            entry = None if recorded_entry is None else int(str(recorded_entry), 16)
+        except ValueError:
+            return None
+        if (not packed or spec.image_base is not None) and base != (spec.image_base or 0):
+            return None
+        if (not packed or spec.entry_point is not None) and entry != spec.entry_point:
+            return None
+        sparse_start = metadata.get(GZF_SPARSE_START) if packed else None
+        return replace(target, layout=RawLayout(base, entry, sparse_start))
 
     def project_path(self, item: Any) -> LocatedProgram:
         spec = self.spec
         target = LocatedProgram.capture(item)
-        if (spec.language or spec.compiler or spec.loader or self.has_layout) and not self._matches(item.getMetadata()):
+        if not (spec.language or spec.compiler or spec.loader or self.has_layout):
+            return target
+        matched = self._match(target, item.getMetadata(), file_import=False)
+        if matched is None:
             raise MechaError(
                 "IMPORT_OPTIONS_MISMATCH",
                 f"{item.getPathname()} was imported with different options",
                 hint="Pass the original binary's filesystem path to import with these options.",
             )
-        if self.has_layout:
-            return replace(target, layout=self.layout)
-        return target
+        return matched
 
     def match_import(self, candidate: LocatedProgram, metadata: Any) -> LocatedProgram | None:
-        if not self._matches(metadata, file_import=True):
-            return None
-        if str(metadata.get("Executable Format")) == "Raw Binary" and (
-            self.has_layout or candidate.archive_sha256 is None
-        ):
-            return replace(candidate, layout=self.layout)
-        return candidate
+        return self._match(candidate, metadata, file_import=True)
 
 
 class HeadlessBackend:
@@ -466,7 +524,17 @@ class HeadlessBackend:
                 return options.project_path(named[0])
         source = resolve_import_path(path, self.settings.import_roots)
         digest = file_sha256(source, check_cancelled=check_cancelled)
-        return lookup.by_digest(digest, refine=options.match_import) or ImportSource(source, digest)
+        packed = spec.loader == "GzfLoader"
+        if spec.loader is None and source.suffix.lower() == ".gzf":
+            from ghidra.framework.store.local import ItemSerializer
+            from java.io import File
+
+            # Match GzfLoader's detection even when a compiler hint would
+            # otherwise make Ghidra treat the archive itself as a raw image.
+            packed = bool(ItemSerializer.isPackedFile(File(str(source))))
+            if packed:
+                options = _ImportOptions(replace(spec, loader="GzfLoader"))
+        return lookup.by_digest(digest, refine=options.match_import) or ImportSource(source, digest, packed)
 
     def _other_architectures(self, path: Path, chosen: str) -> list[str]:
         """Preferred load specs the loader did not pick (the other slices of a universal binary)."""
@@ -500,12 +568,16 @@ class HeadlessBackend:
         builder = (
             pyghidra.program_loader().project(self.project).projectFolderPath("/").source(str(path)).monitor(monitor)
         )
-        if spec.loader:
-            builder = builder.loaders(spec.loader)
-        if spec.language:
-            builder = builder.language(spec.language)
-        if spec.compiler:
-            builder = builder.compiler(spec.compiler)
+        packed = source.packed
+        if packed:
+            builder = builder.loaders("GzfLoader")
+        else:
+            if spec.loader:
+                builder = builder.loaders(spec.loader)
+            if spec.language:
+                builder = builder.language(spec.language)
+            if spec.compiler:
+                builder = builder.compiler(spec.compiler)
         try:
             results = builder.load()
         except Exception as exc:
@@ -523,9 +595,6 @@ class HeadlessBackend:
             program = loaded.getDomainObject()
             digest = program.getExecutableSHA256()
             executable_sha256 = str(digest) if digest is not None else None
-            packed = path.suffix.lower() == ".gzf" and (
-                spec.loader == "GzfLoader" or (spec.loader is None and executable_sha256 != source.sha256)
-            )
             # Some loaders set the digest before copying the bytes. Check the
             # source again after load and before saving anything to the project.
             try:
@@ -538,6 +607,18 @@ class HeadlessBackend:
                     f"Could not verify {path.name} against the file matched during lookup.",
                     hint="Wait for the file to finish updating, then retry open_program.",
                 )
+            # Restoring a database can silently ignore loader hints. Reject
+            # the mismatch before loaded.save() creates a project file.
+            if (spec.language and str(program.getLanguageID()) != spec.language) or (
+                spec.compiler and str(program.getCompilerSpec().getCompilerSpecID()) != spec.compiler
+            ):
+                raise MechaError(
+                    "IMPORT_OPTIONS_MISMATCH",
+                    f"{path.name} loaded as {program.getLanguageID()} with compiler "
+                    f"{program.getCompilerSpec().getCompilerSpecID()}, contrary to the requested import options.",
+                    hint="Check the requested language and compiler. A GZF preserves its original program settings.",
+                )
+            layout = None
             configure_layout = spec.image_base is not None or spec.entry_point is not None
             if packed or configure_layout:
                 if configure_layout and str(program.getExecutableFormat()) != "Raw Binary":
@@ -548,21 +629,18 @@ class HeadlessBackend:
                     options = program.getOptions(program.PROGRAM_INFO)
                     if packed:
                         options.setString(GZF_SHA256, source.sha256)
-                    if spec.image_base is not None:
-                        program.setImageBase(to_address(program, spec.image_base), True)
+                        options.setString(GZF_LAYOUT, _archive_layout(spec))
                     if configure_layout:
-                        options.setString(RAW_BASE, hex(spec.image_base or 0))
-                    if spec.entry_point is not None:
-                        address = to_address(program, spec.entry_point)
-                        if not program.getMemory().contains(address):
-                            raise MechaError("IMPORT_FAILED", "entry_point is outside the loaded raw image")
-                        program.getSymbolTable().addExternalEntryPoint(address)
-                        options.setString(RAW_ENTRY, hex(spec.entry_point))
+                        layout = _configure_layout(program, spec, packed=packed)
+                        if not layout.matches(program):
+                            raise MechaError("IMPORT_OPTIONS_MISMATCH", "Cannot verify the loaded raw image layout.")
                     commit = True
                 finally:
                     program.endTransaction(tx, commit)
             domain_file = loaded.save(monitor)
             target = LocatedProgram.capture(domain_file, sha256=executable_sha256)
+            if layout is not None:
+                target = replace(target, layout=layout)
             if packed:
                 target = replace(target, archive_sha256=source.sha256)
             return domain_file, target
@@ -676,8 +754,8 @@ class HeadlessBackend:
     def unsaved(self, handle: ProgramHandle) -> bool:
         return bool(handle.program.isChanged())
 
-    def describe(self, handle: ProgramHandle) -> dict[str, Any]:
-        return describe_program(handle)
+    def describe(self, handle: ProgramHandle, *, summary: bool = False) -> dict[str, Any]:
+        return describe_program(handle, summary=summary)
 
     def status(self) -> dict[str, Any]:
         status: dict[str, Any] = {

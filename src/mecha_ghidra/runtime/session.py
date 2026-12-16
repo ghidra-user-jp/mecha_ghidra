@@ -815,7 +815,10 @@ class Workspace:
         """Begin opening ``spec`` on a thread of its own; the returned job ends with the program card."""
         with self._lock:
             running = self._opening.get(spec)
-            if job is None and running is not None and not running.done.is_set():
+            if job is None and running is not None and running.program is None and not running.done.is_set():
+                # Rank the shared work by its last request. Once published,
+                # the normal alias path handles a later request independently.
+                running.last_requested = time.monotonic()
                 return running
             if job is None:
                 job = self.jobs.create("open_program", None, spec.path)
@@ -1069,47 +1072,57 @@ class Workspace:
         return card
 
     def list(self, owner: Owner | None = None) -> dict[str, Any]:
+        finish = self.prepare_list(owner)
+        return finish()
+
+    def prepare_list(self, owner: Owner | None = None) -> Callable[[], dict[str, Any]]:
+        """Read the backend off-thread. Only the caller accepting the result can select a default."""
         with self._lock:
-            keys = self.visible_keys(owner)
-            sessions = [self.sessions[key] for key in keys]
+            sessions = [self.sessions[key] for key in self.visible_keys(owner)]
+        shown = {}
         programs = []
         for session in sessions:
             if not session.handle.is_open(self.backend):
                 self._forget(session)
                 continue
+            shown[session.key] = session
             entry: dict[str, Any] = {"program": session.key, "name": session.name}
             try:
-                described = session.handle.describe(self.backend)
-                for field in ("format", "language", "function_count", "analyzed", "unsaved", "shared"):
-                    if field in described:
-                        entry[field] = described[field]
+                entry.update(session.handle.describe(self.backend, summary=True))
             except Exception as exc:
                 entry["error"] = f"{type(exc).__name__}: {exc}"
             busy = session.busy_with(owner)
             if busy is not None:
                 entry["busy_with"] = busy
             programs.append(entry)
-        current = self._current_for(owner, remember=True)
-        for entry in programs:
-            entry["current"] = entry["program"] == current
-        open_keys = {entry["program"] for entry in programs}
         files = self.backend.project_files()
         for item in files:
-            item["open"] = item.get("path") in open_keys
-        listing: dict[str, Any] = {"status": "ok", "current": current if current in open_keys else None}
-        listing["programs"] = programs
-        listing["project_files"] = files
+            item["open"] = item.get("path") in shown
+        listing: dict[str, Any] = {"status": "ok", "programs": programs, "project_files": files}
         listing.update(self.backend.status())
+        opening_jobs = [job for job in self.jobs.running() if job.kind == "open_program"]
         opening = [
             job.summary()
-            for job in self.jobs.running()
-            if job.kind == "open_program"
+            for job in opening_jobs
+            if not job.done.is_set()
             and job.phase in (None, "locating", "opening", "importing")
             and (owner is None or job.owner == owner)
         ]
         if opening:
             listing["opening"] = opening
-        return listing
+
+        def finish() -> dict[str, Any]:
+            # An alias may still be analyzing an existing program after lookup
+            # has ended, without a new provisional grant.
+            starting = any(job.owner is None and not job.done.is_set() for job in opening_jobs)
+            with self._lock:
+                current = self._leases.listed_current(owner, shown, opening=starting or bool(self._opening))
+            for entry in programs:
+                entry["current"] = entry["program"] == current
+            listing["current"] = current
+            return listing
+
+        return finish
 
     def close(
         self, program: str | None, save: bool | None, owner: Owner | None = None, job: Job | None = None

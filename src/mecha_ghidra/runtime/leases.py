@@ -20,6 +20,8 @@ if TYPE_CHECKING:
     from mecha_ghidra.runtime.session import ProgramSession
 
 Owner = str | ClientLease
+# A cookie-less HTTP client may never return to claim its first listing.
+MAX_LISTED_DEFAULTS = 128
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +63,9 @@ class ProgramLeases:
         self._clients: WeakValueDictionary[str, ClientLease] = WeakValueDictionary()
         self.by_owner: dict[Owner, dict[str, _Lease]] = {}
         self._preopened: dict[str, _StartupProgram] = {}
+        # A first listing during startup is a choice, not a grant. It must
+        # neither keep a program open nor count as a co-owner on discard.
+        self._listed_defaults: dict[Owner, str] = {}
         # An already waiting implicit execution must not follow the next
         # startup default after a close, even if list_programs noticed it first.
         self._startup_closed_at: WeakKeyDictionary[ClientLease, float] = WeakKeyDictionary()
@@ -76,6 +81,7 @@ class ProgramLeases:
         self.by_owner.clear()
         self._clients.clear()
         self._preopened.clear()
+        self._listed_defaults.clear()
         self._startup_closed_at.clear()
         self._provisional.clear()
         self._selected_at.clear()
@@ -95,6 +101,7 @@ class ProgramLeases:
             client.retired = True
             self._startup_closed_at.pop(client, None)
         departed = client or owner
+        self._listed_defaults.pop(departed, None)
         for startup in self._preopened.values():
             startup.declined.discard(departed)
         return departed
@@ -136,10 +143,13 @@ class ProgramLeases:
     def _initial_leases(self, owner: Owner) -> dict[str, _Lease]:
         """Snapshot --open programs, including any still awaiting analysis."""
         held = {}
+        listed = self._listed_defaults.pop(owner, None)
         for key, startup in self._preopened.items():
             if owner not in startup.declined and not self._sessions[key].closing:
                 pending = self._provisional.get(key)
-                held[key] = _Lease(pending.token if pending and pending.job.owner is None else None)
+                held[key] = _Lease(
+                    pending.token if pending and pending.job.owner is None else None, startup_default=key == listed
+                )
         return held
 
     def _offer_startup(self, key: str, grant: object | None = None) -> None:
@@ -169,9 +179,33 @@ class ProgramLeases:
                 return key
         return self._startup_default(owner, remember=remember)
 
+    def listed_current(self, owner: Owner | None, shown: Mapping[str, ProgramSession], *, opening: bool) -> str | None:
+        """Only commit a choice if this exact session is in the successful reply."""
+        current = self.current_for(owner)
+        if current is None or current not in shown or shown[current] is not self._sessions.get(current):
+            return None
+        if isinstance(owner, ClientLease) and owner.retired:
+            return None
+        if owner is None or owner in self._listed_defaults:
+            return current
+        held = self.by_owner.get(owner)
+        if held is not None:
+            if held[current].requested < 0:
+                held[current].startup_default = True
+            return current
+        if opening or any(grant.job.owner is None for grant in self._provisional.values()):
+            # Never evict a choice already shown to another client. At capacity
+            # the new client can still select a program explicitly.
+            if len(self._listed_defaults) >= MAX_LISTED_DEFAULTS:
+                return None
+            self._listed_defaults[owner] = current
+        return current
+
     def _startup_default(self, owner: Owner | None = None, *, remember: bool = False) -> str | None:
         """Keep an established choice on its lease. Rank unused programs by request, not completion."""
         held = self.by_owner.get(owner)
+        if held is None and owner in self._listed_defaults:
+            return self._listed_defaults[owner]
         if held:
             for key, lease in held.items():
                 if lease.startup_default:
@@ -238,8 +272,12 @@ class ProgramLeases:
                 "The startup program selected while waiting was closed.",
                 hint="Check list_programs and specify the intended program explicitly.",
             )
-        sessions = {key: self._sessions[key] for key in self.visible_keys(owner)}
-        if not sessions:
+        # Reuse the existing key index for a default or an exact path. Only
+        # new clients and name resolution need to enumerate visible programs.
+        visible = self._sessions if owner is None else self.by_owner.get(owner)
+        if visible is None:
+            visible = dict.fromkeys(self.visible_keys(owner))
+        if not visible:
             raise MechaError(
                 PROGRAM_NOT_OPEN,
                 "no program is open",
@@ -247,17 +285,20 @@ class ProgramLeases:
             )
         if program is None:
             current = self._startup_default(owner) if startup_only else self.current_for(owner)
-            if current not in sessions:
+            if current not in visible:
                 raise MechaError(
                     PROGRAM_NOT_OPEN,
                     "no program has finished opening",
                     hint="Wait for open_program to succeed, or open the desired program again.",
                 )
-            session = sessions[current]
+            session = self._sessions[current]
         else:
             # Resolve against all visible programs first. Filtering by startup
             # before matching could redirect an ambiguous name to just one file.
-            session = sessions.get(program) or self._match(program, sessions)
+            if program in visible:
+                session = self._sessions[program]
+            else:
+                session = self._match(program, {key: self._sessions[key] for key in visible})
             # A second --open may still be resolving a path or an import
             # alias. Full paths and known ambiguities need no further lookup.
             if "/" not in program and "\\" not in program and any(not job.done.is_set() for job in opening):
@@ -322,7 +363,7 @@ class ProgramLeases:
             self.by_owner[job.owner] = held
         elif key not in self._preopened:
             grant = self._provisional[key] = _PendingGrant(job)
-            self._preopened[key] = _StartupProgram(job.created)
+            self._preopened[key] = _StartupProgram(job.last_requested)
             self._offer_startup(key, grant.token)
 
     def complete_open(self, key: str, job: Job) -> bool:
@@ -336,11 +377,11 @@ class ProgramLeases:
             # A full project path and a short name can resolve to one program.
             # Rank by the latest successful request, even for a late first thread.
             startup = self._preopened[key]
-            startup.requested = max(startup.requested, job.created)
+            startup.requested = max(startup.requested, job.last_requested)
             self._preopened = dict(sorted(self._preopened.items(), key=lambda item: item[1].requested))
-        if self.current is None or job.created >= self._selected_at.get(None, -1):
+        if self.current is None or job.last_requested >= self._selected_at.get(None, -1):
             self.current = key
-            self._selected_at[None] = job.created
+            self._selected_at[None] = job.last_requested
         if job.owner is not None:
             held = self.by_owner.get(job.owner)
             if held and key in held and job.created >= held[key].requested:
@@ -386,6 +427,11 @@ class ProgramLeases:
 
     def forget(self, key: str) -> None:
         self._preopened.pop(key, None)
+        for owner, listed in list(self._listed_defaults.items()):
+            if listed == key:
+                del self._listed_defaults[owner]
+                if isinstance(owner, ClientLease):
+                    self._startup_closed_at[owner] = time.monotonic()
         self._provisional.pop(key, None)
         for owner, held in list(self.by_owner.items()):
             self._remove_lease(owner, key)

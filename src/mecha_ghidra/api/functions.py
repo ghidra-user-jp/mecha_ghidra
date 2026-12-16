@@ -290,9 +290,14 @@ class Functions:
             return []
         regex = compile_pattern(pattern)
         found: list[Function] = []
-        for function in self:
-            if regex.search(function.name):
-                found.append(function)
+        context = self._db._context
+        program = context.program
+        # The manager yields live functions. Only re-resolve identities that
+        # will escape the scan. Later model access still validates each use.
+        for raw in program.getFunctionManager().getFunctions(True):
+            context.check_cancelled()
+            if regex.search(str(raw.getName())):
+                found.append(Function(self._db, checked_raw(program, raw)))
                 if limit is not None and len(found) >= limit:
                     break
         return found

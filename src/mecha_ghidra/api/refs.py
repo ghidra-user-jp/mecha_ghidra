@@ -62,6 +62,21 @@ def string_component(data: Any) -> tuple[str, int] | None:
     return None if path is None else (str(path), int(data.getRootOffset()))
 
 
+def _live_unit(raw: Any, component: tuple[str, int] | None) -> Any:
+    # Components can report their old address and still be valid after their
+    # parent was replaced. Refresh from the root down, including after a rebase.
+    root = raw if component is None else raw.getRoot()
+    root.getAddress()
+    if not root.isValid():
+        raise _stale()
+    if component is None:
+        return root
+    current = root.getComponent(raw.getComponentPath())
+    if current is None or string_component(current) != component:
+        raise _stale()
+    return current
+
+
 def checked_raw(program: Any, ref: Any) -> Any:
     """Reject objects owned by another program or invalidated by an edit or Undo."""
     raw = getattr(ref, "raw", ref)
@@ -80,17 +95,7 @@ def checked_raw(program: Any, ref: Any) -> Any:
             hint="Use its own db, or look up the intended address or name in the target program.",
         )
     if isinstance(ref, String) and raw is not None:
-        # A component can still report its old address and length after the
-        # enclosing data was removed. Reading the root address first refreshes
-        # its state after a rebase, then the component path refreshes each level.
-        root = raw if ref._component is None else raw.getRoot()
-        root.getAddress()
-        if not root.isValid():
-            raise _stale()
-        if ref._component is not None:
-            raw = root.getComponent(raw.getComponentPath())
-            if raw is None or string_component(raw) != ref._component:
-                raise _stale()
+        raw = _live_unit(raw, ref._component)
         if raw.getLength() != ref.length or str(raw.getDataType().getName()) != ref.type:
             raise _stale()
         return raw
@@ -113,6 +118,9 @@ def checked_raw(program: Any, ref: Any) -> Any:
         elif is_java(raw, "ghidra.program.model.symbol.Symbol"):
             if raw.isDeleted() or (isinstance(ref, Symbol) and address_to_int(raw.getAddress()) != ref.address):
                 raise _stale()
+        elif is_java(raw, "ghidra.program.model.listing.CodeUnit") and callable(getattr(raw, "isValid", None)):
+            component = string_component(raw) if is_java(raw, "ghidra.program.model.listing.Data") else None
+            return _live_unit(raw, component)
     return raw
 
 
@@ -183,14 +191,14 @@ def suggest_symbols(program: Any, name: str) -> list[str]:
     return names
 
 
-def _not_found(program: Any, what: str, name: str) -> MechaError:
+def _symbol_not_found(program: Any, name: str) -> MechaError:
     near = suggest_symbols(program, name)
     hint = (
         "Similar names: " + ", ".join(near) + "."
         if near
         else "db.functions.find(pattern) and db.symbols(pattern) search by substring or regex."
     )
-    return MechaError(f"{what}_NOT_FOUND", f"no {what.lower().replace('_', ' ')} named {name!r}", hint=hint)
+    return MechaError("SYMBOL_NOT_FOUND", f"no symbol named {name!r}", hint=hint)
 
 
 def explicit_address(program: Any, text: str) -> Any:
@@ -226,7 +234,7 @@ def to_address(program: Any, ref: Any) -> Any:
         parsed = program.getAddressFactory().getAddress(text)
         if parsed is not None:
             return parsed
-        raise _not_found(program, "SYMBOL", text)
+        raise _symbol_not_found(program, text)
     raw = checked_raw(program, ref)
     if is_java(raw, "ghidra.program.model.address.Address"):
         return raw
@@ -259,7 +267,7 @@ def to_function(program: Any, ref: Any, *, containing: bool = True) -> Any:
         address = to_address(program, ref)
     except MechaError as exc:
         if exc.code == "SYMBOL_NOT_FOUND" and isinstance(ref, str):
-            raise _not_found(program, "FUNCTION", ref.strip()) from exc
+            raise MechaError("FUNCTION_NOT_FOUND", f"no function named {ref.strip()!r}", hint=exc.hint) from exc
         raise
     manager = program.getFunctionManager()
     function = manager.getFunctionAt(address)

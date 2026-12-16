@@ -475,11 +475,11 @@ def test_swing_can_read_another_program_and_cancel_while_its_card_is_slow(monkey
     listing = threading.Thread(target=workspace.list)
     describe = backend.describe
 
-    def slow_card(handle):
+    def slow_card(handle, *, summary=False):
         if handle.key == "/b.exe":
             started.set()
             assert resume.wait(5)
-        return describe(handle)
+        return describe(handle, summary=summary)
 
     try:
         for path in ("/a.exe", "/b.exe"):

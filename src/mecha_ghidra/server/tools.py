@@ -243,6 +243,8 @@ PROGRAM_SCHEMA = _result_schema(
 LIST_SCHEMA = _result_schema(
     {
         "current": {"type": ["string", "null"]},
+        "lease_id": {"type": "string"},
+        "lease_note": {"type": "string"},
         "programs": {"type": "array", "items": {"type": "object"}},
         "project_files": {"type": "array", "items": {"type": "object"}},
         "backend": {"type": "string"},
